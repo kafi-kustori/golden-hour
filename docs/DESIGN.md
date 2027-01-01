@@ -2,7 +2,7 @@
 
 One service between the banks and their customers. It reads each message, follows the stolen money, asks the right bank to act, and records why.
 
-**The LLM reads and writes. Code decides about money.** A freeze must be explainable and repeatable, so the LLM only turns text and scans into facts and drafts replies. Tracing, scoring, rule choice and every action are plain code.
+**The LLM reads and writes. Code decides about money.** A freeze must be explainable and repeatable, so the LLM turns text and scans into facts, and drafts replies. Tracing, scoring, rule choice and every action are plain code. One exception is limited on purpose: for an account with the verdict WATCH the LLM argues both sides (`src/brain/second-look.ts`), and only arguments that cite real bank rows count. They move the score by at most 2 points.
 
 | Folder | Job | May import |
 |---|---|---|
