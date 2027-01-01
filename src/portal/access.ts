@@ -1,4 +1,5 @@
 // Pure visibility rules for the portal. No I/O: every function takes rows and a viewer.
+import { withoutPhones } from '../shared/phones.ts';
 
 export type ViewerRole = 'ADMIN' | 'OFFICER';
 export type CaseRole = 'HOME' | 'HOLDER';
@@ -325,14 +326,13 @@ export function redactLinkedCases(
 // ---------- phone numbers are never returned to anybody ----------
 
 const PHONE_KEY = /(^|_)(phone|phones|mobile|msisdn|whatsapp)(_?number)?$/i;
-const PHONE_TEXT = /(?<!\d)(?:\+?880[\s-]?|0)1[3-9]\d(?:[\s-]?\d){7}(?!\d)/g;
 
 export function isPhoneKey(key: string): boolean {
   return PHONE_KEY.test(key) || key.toLowerCase().endsWith('phone');
 }
 
 function scrub(value: unknown): unknown {
-  if (typeof value === 'string') return value.replace(PHONE_TEXT, '[redacted]');
+  if (typeof value === 'string') return withoutPhones(value, '[redacted]');
   if (Array.isArray(value)) return value.map(scrub);
   if (value instanceof Date) return value.toISOString();
   if (value && typeof value === 'object') {
