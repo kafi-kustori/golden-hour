@@ -129,7 +129,7 @@ function Routes({ user, path, banks }: { user: User; path: string; banks: Record
   }
 
   if (path === '/admin') return <OverviewPage />;
-  if (path === '/admin/live') return <LivePage />;
+  if (path === '/admin/live') return <LivePage banks={banks} />;
   if (path === '/admin/officers') return <OfficersPage />;
   if (path === '/admin/failures') return <FailuresPage />;
   if (path === '/admin/llm') return <LlmCostPage />;
