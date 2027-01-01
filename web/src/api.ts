@@ -3,6 +3,7 @@ import type {
   Bank,
   CaseDetail,
   CaseSummary,
+  Correction,
   Failures,
   Freeze,
   LibraryDocument,
@@ -12,6 +13,7 @@ import type {
   Run,
   User,
   UserStatus,
+  Verdict,
 } from './types.ts';
 
 export class ApiError extends Error {
@@ -71,6 +73,9 @@ export const api = {
   runs: () => request<Run[]>('GET', '/api/runs'),
   cases: (query: string) => request<CaseSummary[]>('GET', `/api/cases${query ? `?${query}` : ''}`),
   caseDetail: (id: string) => request<CaseDetail>('GET', `/api/cases/${encodeURIComponent(id)}`),
+  addCorrection: (caseId: string, input: { account_id: string; should_be: Verdict; reason: string }) =>
+    request<Correction>('POST', `/api/cases/${encodeURIComponent(caseId)}/corrections`, input),
+  removeCorrection: (id: string) => request<{ ok: boolean }>('DELETE', `/api/corrections/${encodeURIComponent(id)}`),
   freezes: (query: string) => request<Freeze[]>('GET', `/api/freezes${query ? `?${query}` : ''}`),
 
   notices: () => request<Notice[]>('GET', '/api/notices'),

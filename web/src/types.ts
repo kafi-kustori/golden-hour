@@ -123,6 +123,19 @@ export interface LinkedCase {
   accountId: string | null;
 }
 
+export type Verdict = 'FREEZE' | 'WATCH' | 'LEAVE';
+
+export interface Correction {
+  id: string;
+  bank: string;
+  accountId: string;
+  decided: Verdict;
+  shouldBe: Verdict;
+  reason: string;
+  createdByName: string | null;
+  createdAt: string;
+}
+
 export interface CaseDetail extends CaseSummary {
   steps: VisibleStep[];
   transfers: Transfer[];
@@ -130,6 +143,7 @@ export interface CaseDetail extends CaseSummary {
   linkedCases: LinkedCase[];
   linkedHiddenCount: number;
   llm: { costUsd: number; calls: number };
+  corrections: Correction[];
 }
 
 export interface Notice {

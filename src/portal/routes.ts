@@ -15,6 +15,7 @@ import {
   registerAuth,
 } from './auth.ts';
 import { registerCases } from './cases.ts';
+import { registerCorrections } from './corrections.ts';
 import { registerDocuments } from './documents.ts';
 import { registerNotices } from './notices.ts';
 import { seedPortal } from './seed.ts';
@@ -74,6 +75,7 @@ export async function registerPortal(app: FastifyInstance, db: pg.Pool): Promise
 
     await registerAuth(portal, db, limiter, emailLimiter);
     await registerCases(portal, db);
+    await registerCorrections(portal, db);
     await portal.register(async (adminOnly) => {
       adminOnly.addHook('onRequest', async (req, reply) => {
         if (req.portalUser?.role !== 'ADMIN' || req.portalUser.status !== 'APPROVED') {
