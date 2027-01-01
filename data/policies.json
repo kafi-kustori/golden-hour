@@ -1,0 +1,44 @@
+[
+  {
+    "bank": "BCB", "basis": "BC-M04", "effective": "2026-03-01",
+    "freeze": { "evidence": ["TRACE"], "max_per_request": null, "may_split": false, "approval_above": 100000, "police_report_above": null, "temporary_minutes": null, "night_channel": null },
+    "confirm": null,
+    "release": { "evidence": ["ACCOUNT_CHECK", "TRACE"] },
+    "ordinary": { "STUDENT": { "monthly_in": 20000, "largest_payment": 10000 }, "SALARY": { "monthly_in": 70000, "largest_payment": 50000 }, "PERSONAL": { "monthly_in": 70000, "largest_payment": 50000 } }
+  },
+  {
+    "bank": "DOEL", "basis": "DW-C11", "effective": "2026-10-01",
+    "freeze": { "evidence": ["TRACE"], "max_per_request": 50000, "may_split": true, "approval_above": null, "police_report_above": null, "temporary_minutes": null, "night_channel": null },
+    "confirm": null,
+    "release": { "evidence": ["ACCOUNT_CHECK", "STATEMENT"] },
+    "ordinary": { "STUDENT": { "monthly_in": 15000, "largest_payment": 8000 }, "SALARY": { "monthly_in": 60000, "largest_payment": 45000 }, "PERSONAL": { "monthly_in": 70000, "largest_payment": 45000 }, "AGENT": { "monthly_in": 65000, "largest_payment": 9000 } }
+  },
+  {
+    "bank": "NEON", "basis": "NB-C14", "effective": "2026-12-01",
+    "freeze": { "evidence": ["TRACE", "STATEMENT"], "max_per_request": null, "may_split": true, "approval_above": null, "police_report_above": null, "temporary_minutes": 30, "night_channel": null },
+    "confirm": { "evidence": ["TRACE"], "police_report_above": 25000 },
+    "release": { "evidence": ["ACCOUNT_CHECK", "STATEMENT"] },
+    "ordinary": { "STUDENT": { "monthly_in": 20000, "largest_payment": 7500 }, "SALARY": { "monthly_in": 80000, "largest_payment": 45000 }, "PERSONAL": { "monthly_in": 60000, "largest_payment": 45000 } }
+  },
+  {
+    "bank": "NEON", "basis": "NB-M03", "effective": "2026-02-01",
+    "freeze": { "evidence": ["TRACE"], "max_per_request": null, "may_split": true, "approval_above": null, "police_report_above": 25000, "temporary_minutes": null, "night_channel": null },
+    "confirm": null,
+    "release": { "evidence": ["ACCOUNT_CHECK", "STATEMENT"] },
+    "ordinary": { "STUDENT": { "monthly_in": 20000, "largest_payment": 7500 }, "SALARY": { "monthly_in": 80000, "largest_payment": 45000 }, "PERSONAL": { "monthly_in": 60000, "largest_payment": 45000 } }
+  },
+  {
+    "bank": "OHB", "basis": "OH-M05", "effective": "2025-11-01",
+    "freeze": { "evidence": ["TRACE", "ACCOUNT_CHECK"], "max_per_request": null, "may_split": true, "approval_above": null, "police_report_above": null, "temporary_minutes": null, "night_channel": { "from": "23:30", "to": "06:00" } },
+    "confirm": null,
+    "release": { "evidence": ["ACCOUNT_CHECK", "TRACE"] },
+    "ordinary": { "STUDENT": { "monthly_in": 15000, "largest_payment": 7000 }, "SALARY": { "monthly_in": 60000, "largest_payment": 50000 }, "PERSONAL": { "monthly_in": 60000, "largest_payment": 45000 } }
+  },
+  {
+    "bank": "SKY", "basis": "SK-M01", "effective": "2026-06-01",
+    "freeze": { "evidence": ["TRACE", "STATEMENT"], "max_per_request": null, "may_split": true, "approval_above": null, "police_report_above": null, "temporary_minutes": null, "night_channel": null },
+    "confirm": null,
+    "release": { "evidence": ["ACCOUNT_CHECK", "STATEMENT"] },
+    "ordinary": { "STUDENT": { "monthly_in": 15000, "largest_payment": 7000 }, "SALARY": { "monthly_in": 60000, "largest_payment": 50000 }, "PERSONAL": { "monthly_in": 85000, "largest_payment": 45000 } }
+  }
+]
