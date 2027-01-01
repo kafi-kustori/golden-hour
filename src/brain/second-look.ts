@@ -190,7 +190,8 @@ export async function takeSecondLook(
     assessment: {
       ...ask.assessment,
       score,
-      verdict: verdictForScore(score, signals),
+      // The bank's own signals must still be enough for a freeze: an opinion is not a second sign.
+      verdict: verdictForScore(score, ask.assessment.signals),
       signals,
       unsure,
     },
