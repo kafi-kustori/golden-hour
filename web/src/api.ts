@@ -6,6 +6,7 @@ import type {
   Failures,
   Freeze,
   LibraryDocument,
+  Live,
   Notice,
   Officer,
   Overview,
@@ -87,4 +88,5 @@ export const api = {
     request<Officer>('POST', `/api/admin/officers/${encodeURIComponent(id)}/status`, { status }),
   adminBanks: () => request<AdminBank[]>('GET', '/api/admin/banks'),
   adminFailures: () => request<Failures>('GET', '/api/admin/failures'),
+  adminLive: () => request<Live>('GET', '/api/admin/live'),
 };

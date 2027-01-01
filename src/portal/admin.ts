@@ -10,6 +10,71 @@ const FAILURE_STEP_SQL = `(s.kind = 'ERROR' or s.result in ('FAILED', 'REJECTED'
 // Any freeze not in a terminal state still holds money.
 const ACTIVE_FREEZE_SQL = `lower(f.status) not in ('released', 'lapsed', 'rejected', 'failed', 'expired', 'cancelled')`;
 const FAILURE_LIMIT = 100;
+const LIVE_RUN_LIMIT = 5;
+const LIVE_STEP_LIMIT = 15;
+
+// The page asks every few seconds during a run, so the runs are limited before anything is counted.
+const LIVE_RUNS_SQL = `
+  select r.id, r.run_id, r.status, r.starts_at, r.ends_at, r.seconds_per_minute::float8 as seconds_per_minute,
+         ev.city_time,
+         ev.events_saved, ev.events_done, ev.events_waiting, ev.events_failing, ev.oldest_waiting_seconds,
+         cs.cases_open, cs.cases_closed, cs.cases_replied,
+         ac.actions_pending, ac.actions_overdue,
+         fz.freezes_active, fz.frozen_amount,
+         ll.llm_calls, ll.llm_failed, ll.llm_cost_usd, ll.llm_average_ms
+  from (select * from runs order by created_at desc, id desc limit ${LIVE_RUN_LIMIT}) r
+  cross join lateral (
+    select max(e.at) as city_time,
+           count(*)::int as events_saved,
+           count(*) filter (where e.processed_at is not null)::int as events_done,
+           count(*) filter (where e.processed_at is null)::int as events_waiting,
+           count(*) filter (where e.attempts > 0 and e.processed_at is null)::int as events_failing,
+           extract(epoch from now() - min(e.received_at) filter (where e.processed_at is null))::int
+             as oldest_waiting_seconds
+    from events e
+    where e.run = r.id
+  ) ev
+  cross join lateral (
+    select count(*) filter (where c.status not in ('CLOSED', 'REPLIED'))::int as cases_open,
+           count(*) filter (where c.status = 'CLOSED')::int as cases_closed,
+           count(*) filter (where c.status = 'REPLIED')::int as cases_replied
+    from cases c
+    where c.run = r.id
+  ) cs
+  cross join lateral (
+    -- ready_at is city time, and the city's clock runs faster than ours, so now() would be wrong here.
+    select count(*) filter (where a.status = 'PENDING')::int as actions_pending,
+           count(*) filter (where a.status = 'PENDING' and a.ready_at < ev.city_time)::int as actions_overdue
+    from actions a
+    join cases c on c.id = a.case_id
+    where c.run = r.id
+  ) ac
+  cross join lateral (
+    select count(*) filter (where f.status = 'ACTIVE')::int as freezes_active,
+           coalesce(sum(f.amount) filter (where f.status = 'ACTIVE'), 0)::float8 as frozen_amount
+    from freezes f
+    where f.run = r.id
+  ) fz
+  cross join lateral (
+    select count(*)::int as llm_calls,
+           count(*) filter (where l.ok = false)::int as llm_failed,
+           coalesce(sum(l.cost_usd), 0)::float8 as llm_cost_usd,
+           round(avg(l.ms))::int as llm_average_ms
+    from llm_calls l
+    join cases c on c.id = l.case_id
+    where c.run = r.id
+  ) ll
+  order by r.created_at desc, r.id desc
+`;
+
+const LIVE_STEPS_SQL = `
+  select s.id, s.at, s.city_at, s.case_id, c.city_case_id, s.kind, s.title, s.result, s.bank
+  from steps s
+  join cases c on c.id = s.case_id
+  where c.run = (select id from runs order by created_at desc, id desc limit 1)
+  order by s.id desc
+  limit ${LIVE_STEP_LIMIT}
+`;
 
 type CountRow = { key: string; count: number };
 
@@ -31,6 +96,48 @@ function mapOfficer(row: Record<string, unknown>) {
     bankName: row.bank_name ?? null,
     status: row.status,
     createdAt: isoDate(row.created_at as Date),
+  };
+}
+
+function mapLiveRun(row: Record<string, unknown>) {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    status: row.status,
+    startsAt: isoDate(row.starts_at as Date | null),
+    endsAt: isoDate(row.ends_at as Date | null),
+    secondsPerMinute: row.seconds_per_minute == null ? null : Number(row.seconds_per_minute),
+    cityTime: isoDate(row.city_time as Date | null),
+    eventsSaved: Number(row.events_saved),
+    eventsDone: Number(row.events_done),
+    eventsWaiting: Number(row.events_waiting),
+    eventsFailing: Number(row.events_failing),
+    oldestWaitingSeconds: row.oldest_waiting_seconds == null ? null : Number(row.oldest_waiting_seconds),
+    casesOpen: Number(row.cases_open),
+    casesClosed: Number(row.cases_closed),
+    casesReplied: Number(row.cases_replied),
+    actionsPending: Number(row.actions_pending),
+    actionsOverdue: Number(row.actions_overdue),
+    freezesActive: Number(row.freezes_active),
+    frozenAmount: Number(row.frozen_amount),
+    llmCalls: Number(row.llm_calls),
+    llmFailed: Number(row.llm_failed),
+    llmCostUsd: Number(row.llm_cost_usd),
+    llmAverageMs: row.llm_average_ms == null ? null : Number(row.llm_average_ms),
+  };
+}
+
+function mapLiveStep(row: Record<string, unknown>) {
+  return {
+    id: String(row.id),
+    at: isoDate(row.at as Date | string),
+    cityAt: isoDate(row.city_at as Date | string | null),
+    caseId: row.case_id,
+    cityCaseId: row.city_case_id,
+    kind: row.kind,
+    title: row.title,
+    result: row.result,
+    bank: row.bank,
   };
 }
 
@@ -279,6 +386,15 @@ export async function registerAdmin(portal: FastifyInstance, db: pg.Pool): Promi
         outputTokens: row.output_tokens,
         costUsd: Number(row.cost_usd),
       })),
+    };
+    return reply.send(redactPhones(body));
+  });
+
+  portal.get('/api/admin/live', async (_req, reply) => {
+    const [runsRes, stepsRes] = await Promise.all([db.query(LIVE_RUNS_SQL), db.query(LIVE_STEPS_SQL)]);
+    const body = {
+      runs: runsRes.rows.map(mapLiveRun),
+      latestSteps: stepsRes.rows.map(mapLiveStep),
     };
     return reply.send(redactPhones(body));
   });
