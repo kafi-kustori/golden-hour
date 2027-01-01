@@ -22,6 +22,8 @@ export interface IdentityFacts {
   recent_activity_claim: string | null; recent_transfers: AccountTransfer[]; now: string;
 }
 export interface KnowledgeItem { id: string; issuer: string; title: string; body: string; kind: 'DOCUMENT' | 'NOTICE' }
+export interface CheckedArgument { side: 'THEFT' | 'INNOCENCE'; reason: string; ids: string[] }
+export interface SecondLook { assessment: Assessment; arguments: CheckedArgument[] }
 type OrdinaryOf = (bank: BankId) => Policy['ordinary'];
 
 export interface Brain {
@@ -33,6 +35,8 @@ export interface Brain {
   judgeClaim(lookup: Lookup, transfers: Transfer[], u: Understanding, statement: string | null, ordinary: OrdinaryOf, now: string): Promise<ClaimJudgement>;
   /** Follow the money and judge every account it reached. Does not follow money past an honest receiver. */
   investigate(lookup: Lookup, starts: Transfer[], ctx: { now: string; flagged: Set<string>; ordinary: OrdinaryOf }): Promise<Investigation>;
+  /** Ask the model for both sides of an unclear account; only checked arguments move the score. */
+  takeSecondLook(llm: Llm, lookup: Lookup, ask: { assessment: Assessment; arrived_by: string[]; story: string }): Promise<SecondLook>;
   /** City Notice 1 applied to the rules in force at `now`. */
   choosePolicy(bank: BankId, policies: Policy[], withdrawn: Set<string>, now: string): Policy | null;
   planFreeze(policy: Policy, ask: { account_id: string; amount: number; evidence: EvidenceOnHand; victim_transfers: Transfer[]; now: string }): FreezePlan;
