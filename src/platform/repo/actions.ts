@@ -1,0 +1,82 @@
+import type { ActionRequest } from '../../shared/types';
+import type { Queryable } from '../db';
+
+export type ActionStatus = 'SENDING' | 'PENDING' | 'DONE' | 'FAILED';
+
+export type ActionRow = {
+  id: string;
+  case_id: string;
+  purpose: string;
+  city_action_id: string | null;
+  type: string;
+  request: ActionRequest;
+  status: ActionStatus;
+  result: unknown;
+  ready_at: Date | string | null;
+  attempts: number;
+  created_at: Date | string;
+  finished_at: Date | string | null;
+};
+
+/** Inserts a SENDING action, or returns the one already stored for (case, purpose). */
+export async function beginAction(
+  db: Queryable,
+  caseId: string,
+  purpose: string,
+  request: ActionRequest,
+): Promise<ActionRow> {
+  const inserted = await db.query<ActionRow>(
+    `insert into actions (case_id, purpose, type, request)
+     values ($1, $2, $3, $4::jsonb)
+     on conflict (case_id, purpose) do nothing
+     returning *`,
+    [caseId, purpose, request.type, JSON.stringify(request)],
+  );
+  if (inserted.rows[0]) return inserted.rows[0];
+
+  const existing = await db.query<ActionRow>(
+    'select * from actions where case_id = $1 and purpose = $2',
+    [caseId, purpose],
+  );
+  if (!existing.rows[0]) throw new Error(`action disappeared after conflict: ${purpose}`);
+  return existing.rows[0];
+}
+
+export async function getAction(db: Queryable, id: string): Promise<ActionRow | null> {
+  const result = await db.query<ActionRow>('select * from actions where id = $1', [id]);
+  return result.rows[0] ?? null;
+}
+
+export async function listActions(db: Queryable, caseId: string): Promise<ActionRow[]> {
+  const result = await db.query<ActionRow>(
+    'select * from actions where case_id = $1 order by created_at asc, id asc',
+    [caseId],
+  );
+  return result.rows;
+}
+
+export async function markActionPending(
+  db: Queryable,
+  id: string,
+  cityActionId: string,
+  readyAt: string | Date | null,
+): Promise<void> {
+  await db.query(
+    `update actions
+     set status = 'PENDING', city_action_id = $2, ready_at = $3::timestamptz, attempts = attempts + 1
+     where id = $1`,
+    [id, cityActionId, readyAt],
+  );
+}
+
+export async function finishAction(
+  db: Queryable,
+  id: string,
+  status: 'DONE' | 'FAILED',
+  result: unknown,
+): Promise<void> {
+  await db.query(
+    `update actions set status = $2, result = $3::jsonb, finished_at = now() where id = $1`,
+    [id, status, result === undefined ? null : JSON.stringify(result)],
+  );
+}

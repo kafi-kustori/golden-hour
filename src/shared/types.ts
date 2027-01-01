@@ -16,10 +16,14 @@ export interface Transfer {
   from_account: string; from_bank: string; to_account: string; to_bank: string;
 }
 export interface MonthTotal { month: string; in: number; out: number; count: number }
+export interface AccountFreeze {
+  freeze_id: string; account_id: string; amount: number; kind: 'TEMPORARY' | 'PERMANENT'; basis: string | null;
+  status: 'STARTING' | 'ACTIVE' | 'UNDER_REVIEW' | 'LAPSED' | 'RELEASED';
+}
 export interface Account {
   account_id: string; bank: BankId; view: 'FULL' | 'LIMITED'; type: string; opened: string; monthly: MonthTotal[];
   customer_id?: string; owner?: string; phone?: string; sim_changed?: string | null; balance?: number;
-  freezes?: unknown[]; own_freezes?: unknown[];
+  freezes?: AccountFreeze[]; own_freezes?: AccountFreeze[];
 }
 /** `other`/`memo` are missing at a bank that isn't connected; `dealt_before` replaces them. */
 export interface AccountTransfer {
