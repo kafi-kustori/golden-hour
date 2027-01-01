@@ -1,0 +1,583 @@
+import type {
+  Account,
+  AccountTransfer,
+  ActivityRange,
+  Assessment,
+  MonthTotal,
+  Policy,
+  Signal,
+  Transfer,
+} from '../shared/types';
+
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+
+/** All scoring numbers live here so a verdict can be explained and repeated. */
+export const ASSESS_CONSTANTS = {
+  // Suspicious weights.
+  FAST_OUT_MINUTES: 60,
+  FAST_OUT_SHARE: 0.5,
+  WEIGHT_FAST_OUT: 3,
+  WEIGHT_NAMED_BY_VICTIM: 2,
+  WEIGHT_FIRST_TIME_PAYER: 2,
+  WEIGHT_SEVERAL_FIRST_TIME_PAYERS: 1,
+  SEVERAL_FIRST_TIME_PAYERS: 2,
+  WEIGHT_UNUSUAL_AMOUNT: 1,
+  WEIGHT_MONTH_SPIKE: 1,
+  MONTH_SPIKE_FACTOR: 3,
+  WEIGHT_NEW_ACCOUNT: 1,
+  NEW_ACCOUNT_DAYS: 90,
+  WEIGHT_SIM_CHANGED: 1,
+  SIM_CHANGE_HOURS: 72,
+  WEIGHT_KEEP_SMALL_CUT: 1,
+  KEEP_CUT_MIN: 0.01,
+  KEEP_CUT_MAX: 0.1,
+  WEIGHT_FLAGGED: 2,
+  WEIGHT_CASHED_OUT_SOON: 1,
+  // Honest weights.
+  WEIGHT_HONEST_BUSINESS: -5,
+  // Full months only: the running month is partly over and can't be compared.
+  BUSINESS_STEADY_MONTHS: 5,
+  BUSINESS_STEADY_MAX_RATIO: 3,
+  BUSINESS_OLD_DAYS: 365,
+  WEIGHT_HONEST_AGENT: -4,
+  WEIGHT_REGULAR_PAYER: -3,
+  // Weaker, because the bank doesn't say how often: two thieves may have dealt before as well.
+  WEIGHT_DEALT_BEFORE: -2,
+  REGULAR_PRIOR_PAYMENTS: 2,
+  SALARY_RENT_AMOUNT_TOLERANCE: 0.05,
+  WEIGHT_SALARY_RENT: -2,
+  PERCENT_SCALE: 100,
+  // Verdict thresholds.
+  FREEZE_SCORE: 4,
+  FREEZE_MIN_SUSPICIOUS_SIGNALS: 2,
+  WATCH_SCORE: 2,
+  STRONG_HONEST_WEIGHT: -3,
+} as const;
+
+const SIGNAL_FAST_OUT = 'most received money left within 60 minutes';
+const SIGNAL_NAMED_BY_VICTIM = 'reported payment went straight here';
+const SIGNAL_FIRST_TIME = 'first-time payer tonight';
+const SIGNAL_SEVERAL_FIRST_TIME = 'several first-time payers tonight';
+const SIGNAL_UNUSUAL_AMOUNT = 'payment above ordinary largest payment';
+const SIGNAL_MONTH_SPIKE = 'month far above earlier months';
+const SIGNAL_NEW_ACCOUNT = 'account opened recently';
+const SIGNAL_SIM_CHANGED = 'SIM changed recently';
+const SIGNAL_KEEP_SMALL_CUT = 'passes money on and keeps 1 to 10%';
+const SIGNAL_FLAGGED = 'flagged by another case';
+const SIGNAL_CASHED_OUT = 'cashed out soon after receiving';
+const SIGNAL_HONEST_BUSINESS = 'steady business history';
+const SIGNAL_HONEST_AGENT = 'agent money both ways in earlier months';
+const SIGNAL_REGULAR_PAYER = 'this payer paid regularly before';
+const SIGNAL_SALARY_RENT = 'salary or rent pattern';
+
+export interface IncomingFact {
+  ref: string;
+  from: string;
+  amount: number;
+  at: string;
+  dealtBefore: boolean | undefined;
+}
+
+export interface AccountFacts {
+  account_id: string;
+  type: string;
+  view: Account['view'];
+  opened: string;
+  now: string;
+  monthly: MonthTotal[];
+  simChanged: string | null | undefined;
+  incoming: IncomingFact[];
+  transfers: AccountTransfer[];
+  ordinaryRange: ActivityRange | null;
+  flagged: boolean;
+  namedByVictim: boolean;
+}
+
+function parseTime(value: string): number {
+  return Date.parse(value);
+}
+
+function finiteTime(value: string): number | null {
+  const parsed = parseTime(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function monthlySorted(monthly: MonthTotal[]): MonthTotal[] {
+  return [...monthly].sort((a, b) => a.month.localeCompare(b.month));
+}
+
+function monthTotal(entry: MonthTotal): number {
+  return entry.in + entry.out;
+}
+
+function counterpartyOf(transfer: AccountTransfer): string | null {
+  if (!transfer.other || transfer.other === 'CASH') {
+    return null;
+  }
+  return transfer.other;
+}
+
+function hasRepeatedCounterparties(transfers: AccountTransfer[]): { distinct: number; maxCount: number } {
+  const counts = new Map<string, number>();
+  for (const transfer of transfers) {
+    const other = counterpartyOf(transfer);
+    if (other) {
+      counts.set(other, (counts.get(other) ?? 0) + 1);
+    }
+  }
+  let distinct = 0;
+  let maxCount = 0;
+  for (const count of counts.values()) {
+    if (count >= 2) {
+      distinct += 1;
+    }
+    maxCount = Math.max(maxCount, count);
+  }
+  return { distinct, maxCount };
+}
+
+/** The running month is only partly over, so it is kept apart from the full months before it. */
+function splitMonths(monthly: MonthTotal[], now: string): { earlier: MonthTotal[]; current: MonthTotal | null } {
+  const currentMonth = now.slice(0, 7);
+  return {
+    earlier: monthly.filter((entry) => entry.month < currentMonth),
+    current: monthly.find((entry) => entry.month === currentMonth) ?? null,
+  };
+}
+
+function isSteadyMonthly(monthly: MonthTotal[]): boolean {
+  if (monthly.length < ASSESS_CONSTANTS.BUSINESS_STEADY_MONTHS) {
+    return false;
+  }
+  const totals = monthly.map(monthTotal);
+  if (totals.some((total) => total <= 0)) {
+    return false;
+  }
+  const smallest = Math.min(...totals);
+  const largest = Math.max(...totals);
+  return largest <= smallest * ASSESS_CONSTANTS.BUSINESS_STEADY_MAX_RATIO;
+}
+
+export function gatherFacts(
+  account: Account,
+  incoming: Transfer[],
+  transfers: AccountTransfer[],
+  ordinary: Policy['ordinary'],
+  flagged: Set<string>,
+  now: string,
+  reported: Set<string>,
+): AccountFacts {
+  const type = account.type.toUpperCase();
+  const ordinaryRange = ordinary[type] ?? null;
+  const incomingFacts = incoming.map((transfer) => {
+    const related = transfers.find((item) => item.ref === transfer.ref);
+    return {
+      ref: transfer.ref,
+      from: transfer.from_account,
+      amount: transfer.amount,
+      at: transfer.at,
+      dealtBefore: related?.dealt_before,
+    };
+  });
+  return {
+    account_id: account.account_id,
+    type,
+    view: account.view,
+    opened: account.opened,
+    now,
+    monthly: monthlySorted(account.monthly),
+    simChanged: account.sim_changed,
+    incoming: incomingFacts,
+    transfers,
+    ordinaryRange,
+    flagged: flagged.has(account.account_id),
+    namedByVictim: incoming.some((transfer) => reported.has(transfer.ref)),
+  };
+}
+
+interface PriorPaymentSummary {
+  firstTimePayerKeys: Set<string>;
+  regularPayers: Array<{ payer: string; count: number }>;
+}
+
+function summarizePriorPayers(facts: AccountFacts, unsure: string[]): PriorPaymentSummary {
+  const firstTimePayerKeys = new Set<string>();
+  const regularPayers: Array<{ payer: string; count: number }> = [];
+  const seenRegular = new Set<string>();
+  const notes = new Set<string>();
+
+  for (const incoming of facts.incoming) {
+    if (facts.view === 'LIMITED') {
+      if (incoming.dealtBefore === false) {
+        firstTimePayerKeys.add(incoming.from || incoming.ref);
+      } else if (incoming.dealtBefore === true) {
+        const payer = incoming.from || incoming.ref;
+        if (!seenRegular.has(payer)) {
+          seenRegular.add(payer);
+          regularPayers.push({ payer, count: 1 });
+        }
+        const note = 'The account is LIMITED, so how often this payer paid before could not be counted.';
+        if (!notes.has(note)) {
+          notes.add(note);
+          unsure.push(note);
+        }
+      } else {
+        const note = 'The account is LIMITED and dealt_before was missing, so first-time payer could not be checked.';
+        if (!notes.has(note)) {
+          notes.add(note);
+          unsure.push(note);
+        }
+      }
+      continue;
+    }
+
+    const incomingTime = parseTime(incoming.at);
+    const prior = facts.transfers.filter((transfer) => (
+      transfer.dir === 'IN'
+      && transfer.other === incoming.from
+      && Number.isFinite(parseTime(transfer.at))
+      && parseTime(transfer.at) < incomingTime
+    ));
+    if (prior.length === 0) {
+      firstTimePayerKeys.add(incoming.from || incoming.ref);
+    } else if (prior.length >= ASSESS_CONSTANTS.REGULAR_PRIOR_PAYMENTS && !seenRegular.has(incoming.from)) {
+      seenRegular.add(incoming.from);
+      regularPayers.push({ payer: incoming.from, count: prior.length });
+    }
+  }
+  return { firstTimePayerKeys, regularPayers };
+}
+
+interface FlowSummary {
+  received: number;
+  passedSoon: number;
+  leftSoonShare: number;
+  keepShare: number;
+  cashedSoon: { ref: string; amount: number; minutes: number } | null;
+}
+
+function summarizeFlows(facts: AccountFacts): FlowSummary {
+  const received = facts.incoming.reduce((sum, item) => sum + item.amount, 0);
+  const outgoing = facts.transfers.filter((item) => item.dir === 'OUT');
+  const windowMs = ASSESS_CONSTANTS.FAST_OUT_MINUTES * 60 * 1000;
+  const soonRefs = new Map<string, number>();
+  const allLaterRefs = new Map<string, number>();
+
+  for (const incoming of facts.incoming) {
+    const incomingTime = parseTime(incoming.at);
+    if (!Number.isFinite(incomingTime)) {
+      continue;
+    }
+    for (const out of outgoing) {
+      const outTime = parseTime(out.at);
+      if (outTime >= incomingTime) {
+        allLaterRefs.set(out.ref, out.amount);
+      }
+      if (outTime >= incomingTime && outTime <= incomingTime + windowMs) {
+        soonRefs.set(out.ref, out.amount);
+      }
+    }
+  }
+
+  const rawSoon = [...soonRefs.values()].reduce((sum, amount) => sum + amount, 0);
+  const passedSoon = received > 0 ? Math.min(rawSoon, received) : 0;
+  const leftSoonShare = received > 0 ? passedSoon / received : 0;
+  const rawLater = [...allLaterRefs.values()].reduce((sum, amount) => sum + amount, 0);
+  const passedAll = received > 0 ? Math.min(rawLater, received) : 0;
+  const keepShare = received > 0 ? (received - passedAll) / received : 0;
+
+  let cashedSoon: FlowSummary['cashedSoon'] = null;
+  for (const incoming of facts.incoming) {
+    const incomingTime = parseTime(incoming.at);
+    if (!Number.isFinite(incomingTime)) {
+      continue;
+    }
+    for (const out of outgoing) {
+      const isCash = out.other === 'CASH' || out.other_bank === 'CASH';
+      const outTime = parseTime(out.at);
+      if (isCash && outTime >= incomingTime && outTime <= incomingTime + windowMs) {
+        const minutes = Math.round((outTime - incomingTime) / 60000);
+        if (!cashedSoon || minutes < cashedSoon.minutes) {
+          cashedSoon = { ref: out.ref, amount: out.amount, minutes };
+        }
+      }
+    }
+  }
+
+  return { received, passedSoon, leftSoonShare, keepShare, cashedSoon };
+}
+
+function hasSalaryRentRecurrence(facts: AccountFacts, incoming: IncomingFact): boolean {
+  if (facts.view === 'LIMITED') {
+    return false;
+  }
+  const prior = facts.transfers.filter((transfer) => (
+    transfer.dir === 'IN'
+    && transfer.other === incoming.from
+    && transfer.ref !== incoming.ref
+  ));
+  const months = new Set<string>();
+  for (const transfer of prior) {
+    if (Math.abs(transfer.amount - incoming.amount) <= incoming.amount * ASSESS_CONSTANTS.SALARY_RENT_AMOUNT_TOLERANCE) {
+      months.add(transfer.at.slice(0, 7));
+    }
+  }
+  months.add(incoming.at.slice(0, 7));
+  return months.size >= 2 && prior.length > 0;
+}
+
+function openedDaysAgo(facts: AccountFacts, nowMs: number): number | null {
+  const openedMs = finiteTime(facts.opened);
+  if (openedMs === null || !Number.isFinite(nowMs)) {
+    return null;
+  }
+  const days = (nowMs - openedMs) / DAY_MS;
+  return days >= 0 ? days : null;
+}
+
+function simHoursAgo(simChanged: string | null | undefined, nowMs: number): number | null {
+  if (!simChanged) {
+    return null;
+  }
+  const changedMs = finiteTime(simChanged);
+  if (changedMs === null || !Number.isFinite(nowMs)) {
+    return null;
+  }
+  const hours = (nowMs - changedMs) / HOUR_MS;
+  return hours >= 0 ? hours : null;
+}
+
+function percent(value: number): string {
+  return `${Math.round(value * ASSESS_CONSTANTS.PERCENT_SCALE)}%`;
+}
+
+/**
+ * Pure scoring over already-gathered facts. Every signal names its actual numbers so the
+ * decision can be read by a bank officer.
+ */
+export function scoreFacts(facts: AccountFacts): Assessment {
+  const signals: Signal[] = [];
+  const unsure: string[] = [];
+  const nowMs = parseTime(facts.now);
+  const C = ASSESS_CONSTANTS;
+
+  if (facts.incoming.length === 0) {
+    unsure.push('No incoming transfer was supplied, so received-money signals could not be checked.');
+  }
+
+  const flow = summarizeFlows(facts);
+  if (flow.received > 0 && flow.leftSoonShare >= C.FAST_OUT_SHARE) {
+    signals.push({
+      name: SIGNAL_FAST_OUT,
+      weight: C.WEIGHT_FAST_OUT,
+      note: `${flow.passedSoon} of ${flow.received} Tk received (${percent(flow.leftSoonShare)}) left within ${C.FAST_OUT_MINUTES} minutes.`,
+    });
+  }
+
+  if (facts.namedByVictim) {
+    signals.push({
+      name: SIGNAL_NAMED_BY_VICTIM,
+      weight: C.WEIGHT_NAMED_BY_VICTIM,
+      note: 'The payment reported as stolen was sent to this account itself.',
+    });
+  }
+
+  const payers = summarizePriorPayers(facts, unsure);
+  const firstTimeCount = payers.firstTimePayerKeys.size;
+  if (firstTimeCount >= 1) {
+    signals.push({
+      name: SIGNAL_FIRST_TIME,
+      weight: C.WEIGHT_FIRST_TIME_PAYER,
+      note: `${firstTimeCount} payer(s) had not paid this account before tonight.`,
+    });
+  }
+  if (firstTimeCount >= C.SEVERAL_FIRST_TIME_PAYERS) {
+    signals.push({
+      name: SIGNAL_SEVERAL_FIRST_TIME,
+      weight: C.WEIGHT_SEVERAL_FIRST_TIME_PAYERS,
+      note: `${firstTimeCount} different first-time payers sent money tonight.`,
+    });
+  }
+
+  if (facts.ordinaryRange) {
+    const largestIncoming = Math.max(...facts.incoming.map((item) => item.amount), 0);
+    if (largestIncoming > facts.ordinaryRange.largest_payment) {
+      signals.push({
+        name: SIGNAL_UNUSUAL_AMOUNT,
+        weight: C.WEIGHT_UNUSUAL_AMOUNT,
+        note: `Payment of ${largestIncoming} Tk is above the bank's ordinary largest payment of ${facts.ordinaryRange.largest_payment} Tk for ${facts.type}.`,
+      });
+    }
+  }
+
+  const { earlier, current } = splitMonths(facts.monthly, facts.now);
+  if (current && earlier.length > 0) {
+    const earlierAverage = earlier.reduce((sum, entry) => sum + entry.in, 0) / earlier.length;
+    const spiked = current.in > 0 && current.in >= earlierAverage * C.MONTH_SPIKE_FACTOR;
+    if (spiked) {
+      signals.push({
+        name: SIGNAL_MONTH_SPIKE,
+        weight: C.WEIGHT_MONTH_SPIKE,
+        note: `This month received ${current.in} Tk against an earlier monthly average of ${Math.round(earlierAverage)} Tk over ${earlier.length} month(s).`,
+      });
+    }
+  }
+
+  const openedDays = openedDaysAgo(facts, nowMs);
+  if (openedDays !== null && openedDays <= C.NEW_ACCOUNT_DAYS) {
+    signals.push({
+      name: SIGNAL_NEW_ACCOUNT,
+      weight: C.WEIGHT_NEW_ACCOUNT,
+      note: `Account was opened ${Math.round(openedDays)} days ago (within ${C.NEW_ACCOUNT_DAYS} days).`,
+    });
+  }
+
+  if (facts.view === 'LIMITED') {
+    if (facts.simChanged === null) {
+      // null means the bank reported no SIM change.
+    } else if (facts.simChanged === undefined) {
+      unsure.push('SIM change history is not visible on this LIMITED account.');
+    }
+    unsure.push('Outgoing payment details such as CASH labels and memos are not visible on this LIMITED view.');
+  } else {
+    const hours = simHoursAgo(facts.simChanged, nowMs);
+    if (hours !== null && hours <= C.SIM_CHANGE_HOURS) {
+      signals.push({
+        name: SIGNAL_SIM_CHANGED,
+        weight: C.WEIGHT_SIM_CHANGED,
+        note: `SIM was changed ${Math.round(hours)} hours ago (within ${C.SIM_CHANGE_HOURS} hours).`,
+      });
+    }
+  }
+
+  if (facts.type !== 'AGENT' && flow.received > 0 && flow.keepShare < 1) {
+    if (flow.keepShare >= C.KEEP_CUT_MIN && flow.keepShare <= C.KEEP_CUT_MAX) {
+      const kept = Math.round(flow.received * flow.keepShare);
+      signals.push({
+        name: SIGNAL_KEEP_SMALL_CUT,
+        weight: C.WEIGHT_KEEP_SMALL_CUT,
+        note: `Kept ${kept} of ${flow.received} Tk received (${percent(flow.keepShare)}, between 1% and 10%) while passing the rest on.`,
+      });
+    }
+  }
+
+  if (facts.flagged) {
+    signals.push({
+      name: SIGNAL_FLAGGED,
+      weight: C.WEIGHT_FLAGGED,
+      note: 'Another case already flagged this account.',
+    });
+  }
+
+  if (flow.cashedSoon) {
+    signals.push({
+      name: SIGNAL_CASHED_OUT,
+      weight: C.WEIGHT_CASHED_OUT_SOON,
+      note: `Cashed out ${flow.cashedSoon.amount} Tk (${flow.cashedSoon.ref}) ${flow.cashedSoon.minutes} minutes after receiving money.`,
+    });
+  }
+
+  if (facts.type === 'BUSINESS') {
+    const steady = isSteadyMonthly(earlier);
+    const repeated = hasRepeatedCounterparties(facts.transfers);
+    const openedLongAgo = openedDays !== null && openedDays > C.BUSINESS_OLD_DAYS;
+    const repeatedEnough = repeated.distinct >= 1;
+    const oldWithRepeats = openedLongAgo && repeatedEnough;
+    if (steady || oldWithRepeats) {
+      const parts: string[] = [];
+      if (steady) {
+        parts.push(`${earlier.length} full months of steady totals`);
+      }
+      if (oldWithRepeats) {
+        parts.push(`opened ${Math.round(openedDays ?? 0)} days ago with ${repeated.distinct} repeated counterparties`);
+      }
+      signals.push({
+        name: SIGNAL_HONEST_BUSINESS,
+        weight: C.WEIGHT_HONEST_BUSINESS,
+        note: `BUSINESS history: ${parts.join('; ')}.`,
+      });
+    }
+  }
+
+  if (facts.type === 'AGENT') {
+    const bothWaysMonths = earlier.filter((entry) => entry.in > 0 && entry.out > 0).length;
+    if (bothWaysMonths > 0) {
+      signals.push({
+        name: SIGNAL_HONEST_AGENT,
+        weight: C.WEIGHT_HONEST_AGENT,
+        note: `AGENT had money coming in and going out in ${bothWaysMonths} earlier month(s).`,
+      });
+    }
+  }
+
+  if (payers.regularPayers.length > 0 && facts.view === 'FULL') {
+    const payer = payers.regularPayers[0];
+    signals.push({
+      name: SIGNAL_REGULAR_PAYER,
+      weight: C.WEIGHT_REGULAR_PAYER,
+      note: `Payer ${payer.payer} paid this account ${payer.count} times before (at least ${C.REGULAR_PRIOR_PAYMENTS}).`,
+    });
+  } else if (payers.regularPayers.length > 0 && facts.view === 'LIMITED') {
+    const payer = payers.regularPayers[0];
+    signals.push({
+      name: SIGNAL_REGULAR_PAYER,
+      weight: C.WEIGHT_DEALT_BEFORE,
+      note: `The bank says this account dealt with ${payer.payer} before tonight, but not how often.`,
+    });
+  }
+
+  // Only a repeated payment counts. A memo proves nothing, because the sender writes it.
+  const recurring = facts.incoming.find((item) => hasSalaryRentRecurrence(facts, item));
+  if (recurring) {
+    signals.push({
+      name: SIGNAL_SALARY_RENT,
+      weight: C.WEIGHT_SALARY_RENT,
+      note: `${recurring.from} paid about ${recurring.amount} Tk in an earlier month as well, like a salary or rent.`,
+    });
+  }
+
+  const score = signals.reduce((sum, signal) => sum + signal.weight, 0);
+  const suspiciousCount = signals.filter((signal) => signal.weight > 0).length;
+  const strongHonest = signals.some((signal) => (
+    signal.name === SIGNAL_HONEST_BUSINESS || signal.name === SIGNAL_HONEST_AGENT
+  ));
+
+  let verdict: Assessment['verdict'] = 'LEAVE';
+  if (score >= C.FREEZE_SCORE && suspiciousCount >= C.FREEZE_MIN_SUSPICIOUS_SIGNALS) {
+    verdict = 'FREEZE';
+  } else if (score >= C.WATCH_SCORE) {
+    verdict = 'WATCH';
+  }
+  // City Notice 3: an established honest shop or agent pattern is never frozen on suspicion alone.
+  if (verdict === 'FREEZE' && strongHonest) {
+    verdict = 'WATCH';
+  }
+
+  return {
+    account_id: facts.account_id,
+    score,
+    verdict,
+    signals,
+    unsure,
+  };
+}
+
+export function assessAccount(
+  account: Account,
+  incoming: Transfer[],
+  transfers: AccountTransfer[],
+  ordinary: Policy['ordinary'],
+  flagged: Set<string>,
+  now: string,
+  reported: Set<string> = new Set(),
+): Assessment {
+  const facts = gatherFacts(account, incoming, transfers, ordinary, flagged, now, reported);
+  return scoreFacts(facts);
+}
+
+/** Honest for the trace means LEAVE with at least one honest signal of -3 or stronger. */
+export function isHonestForTrace(assessment: Assessment): boolean {
+  return assessment.verdict === 'LEAVE'
+    && assessment.signals.some((signal) => signal.weight <= ASSESS_CONSTANTS.STRONG_HONEST_WEIGHT);
+}
