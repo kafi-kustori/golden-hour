@@ -232,3 +232,46 @@ export interface Overview {
     byRun: LlmByRun[];
   };
 }
+
+export interface LiveRun {
+  id: string;
+  runId: string;
+  status: string;
+  startsAt: string | null;
+  endsAt: string | null;
+  secondsPerMinute: number | null;
+  cityTime: string | null;
+  eventsSaved: number;
+  eventsDone: number;
+  eventsWaiting: number;
+  eventsFailing: number;
+  oldestWaitingSeconds: number | null;
+  casesOpen: number;
+  casesClosed: number;
+  casesReplied: number;
+  actionsPending: number;
+  actionsOverdue: number;
+  freezesActive: number;
+  frozenAmount: number;
+  llmCalls: number;
+  llmFailed: number;
+  llmCostUsd: number;
+  llmAverageMs: number | null;
+}
+
+export interface LiveStep {
+  id: string;
+  at: string;
+  cityAt: string | null;
+  caseId: string;
+  cityCaseId: string | null;
+  kind: string;
+  title: string;
+  result: string | null;
+  bank: string | null;
+}
+
+export interface Live {
+  runs: LiveRun[];
+  latestSteps: LiveStep[];
+}
