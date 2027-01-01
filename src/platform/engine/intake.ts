@@ -47,7 +47,7 @@ export function understandByCode(message: MessageEvent): Understanding {
     intent,
     language: /[\u0980-\u09ff]/.test(text) ? 'bn' : 'banglish',
     amount,
-    transfer_refs: unique([...(text.match(/\bTX-\d+\b/gi) ?? []), ...(message.transfer_ref ? [message.transfer_ref] : [])]),
+    transfer_refs: unique([...(text.match(/\bTX-\d+\b/gi) ?? []).map((ref) => ref.toUpperCase()), ...(message.transfer_ref ? [message.transfer_ref] : [])]),
     account_ids: unique((text.match(/\b(?:BC|DW|NB|OH|SK)-\d+\b/gi) ?? []).map((id) => id.toUpperCase())),
     time_hint: null,
     about_own_account: true,

@@ -613,8 +613,11 @@ export class CaseContext {
   }
 }
 
-/** A renewal takes about 6 minutes, so it is sent this long before a temporary freeze ends. */
-export const RENEW_BEFORE_MINUTES = 8;
+/**
+ * A renewal is sent this long before a temporary freeze should end. It takes about 6 minutes, and the city
+ * has ended a freeze after 20 minutes that the bank's rule gives 30, so there is room for both.
+ */
+export const RENEW_BEFORE_MINUTES = 18;
 
 function evidenceOf(request: ActionRequest): string[] {
   return 'evidence' in request ? request.evidence : [];
