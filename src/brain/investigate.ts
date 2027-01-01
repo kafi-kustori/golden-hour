@@ -1,14 +1,17 @@
 import type {
   Account,
   AccountTransfer,
+  Assessment,
   BankId,
   Lookup,
   Policy,
   Transfer,
 } from '../shared/types';
 import type { Investigation } from '../shared/brain-api';
-import { assessAccount, isHonestForTrace } from './assess';
+import { ASSESS_CONSTANTS, assessAccount, feesPaidByStudent, isHonestForTrace } from './assess';
 import { trace, type HonestCheck } from './trace';
+
+const FAST_OUT_MS = ASSESS_CONSTANTS.FAST_OUT_MINUTES * 60 * 1000;
 
 export async function investigate(
   lookup: Lookup,
@@ -55,41 +58,49 @@ export async function investigate(
 
   const reported = new Set(starts.map((start) => start.ref));
   const reached = new Map<string, { account: Account; arrivals: Transfer[] }>();
+  // The money moves forward in time, so whoever sent it on is judged before whoever received it.
+  const verdicts = new Map<string, Assessment['verdict']>();
 
-  const honestCheck: HonestCheck = async (account, arrival) => {
-    const entry = reached.get(account.account_id);
-    if (entry) {
-      entry.arrivals.push(arrival.transfer);
-    } else {
-      reached.set(account.account_id, { account, arrivals: [arrival.transfer] });
-    }
+  function isFromSuspect(transfer: Transfer): boolean {
+    const sentAt = Date.parse(transfer.at);
+    return verdicts.get(transfer.from_account) === 'FREEZE'
+      && (reached.get(transfer.from_account)?.arrivals ?? []).some((arrival) => {
+        const waited = sentAt - Date.parse(arrival.at);
+        return waited >= 0 && waited <= FAST_OUT_MS;
+      });
+  }
+
+  async function assess(account: Account, arrivals: Transfer[]): Promise<Assessment> {
     const history = await cachedTransfers(account.account_id);
-    const assessment = assessAccount(
+    return assessAccount(
       account,
-      [arrival.transfer],
+      arrivals,
       history,
       ctx.ordinary(account.bank),
       ctx.flagged,
       ctx.now,
       reported,
+      {
+        fromSuspect: new Set(arrivals.filter(isFromSuspect).map((transfer) => transfer.ref)),
+        feesPaid: await feesPaidByStudent(cachedLookup, account, arrivals, history),
+      },
     );
-    return isHonestForTrace(assessment);
+  }
+
+  const honestCheck: HonestCheck = async (account, arrival) => {
+    const entry = reached.get(account.account_id) ?? { account, arrivals: [] };
+    entry.arrivals.push(arrival.transfer);
+    reached.set(account.account_id, entry);
+    verdicts.set(account.account_id, (await assess(account, entry.arrivals)).verdict);
+    return isHonestForTrace(await assess(account, [arrival.transfer]));
   };
 
   const traceResult = await trace(cachedLookup, starts, { isHonest: honestCheck, notes: unsure });
 
-  const assessments = [];
-  for (const entry of reached.values()) {
-    const history = await cachedTransfers(entry.account.account_id);
-    const assessment = assessAccount(
-      entry.account,
-      entry.arrivals,
-      history,
-      ctx.ordinary(entry.account.bank),
-      ctx.flagged,
-      ctx.now,
-      reported,
-    );
+  const assessments: Assessment[] = [];
+  for (const { account, arrivals } of reached.values()) {
+    const assessment = await assess(account, arrivals);
+    verdicts.set(account.account_id, assessment.verdict);
     assessments.push(assessment);
     for (const note of assessment.unsure) {
       unsure.push(note);

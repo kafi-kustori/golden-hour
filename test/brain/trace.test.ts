@@ -166,3 +166,75 @@ test('money that a freeze already holds is not freezable again', async () => {
   const result = await trace(lookup, [start]);
   assert.equal(result.holdings[0].freezable, 30000);
 });
+
+test('a theft whose two steps are both reported is counted once', async () => {
+  const lookup = new FakeLookup();
+  lookup.addAccount(makeAccount({ account_id: 'BC-2', bank: 'BCB', balance: 0 }));
+  lookup.addAccount(makeAccount({ account_id: 'NB-3', bank: 'NEON', balance: 90000 }));
+  const first = makeTransfer({
+    ref: 'TX-1', at: '2027-01-01T23:00:00+06:00', amount: 40000, from_account: 'BC-1', to_account: 'BC-2',
+  });
+  const second = makeTransfer({
+    ref: 'TX-2', at: '2027-01-01T23:03:00+06:00', amount: 40000, from_account: 'BC-2', to_account: 'NB-3', to_bank: 'NEON',
+  });
+  lookup.addTransfer(first);
+  lookup.addTransfer(second);
+  for (const starts of [[first, second], [second, first]]) {
+    const result = await trace(lookup, starts);
+    assert.deepEqual(result.hops.map((hop) => hop.transfer.ref).sort(), ['TX-1', 'TX-2']);
+    assert.deepEqual(result.holdings.map((item) => [item.account_id, item.stolen_here]), [['NB-3', 40000]]);
+  }
+});
+
+/** 40,000 stolen Tk reach an account whose owner then pays somebody; `balance` is what is left now. */
+async function afterPayment(balance: number | undefined, amount: number, sentOnLater = 0) {
+  const lookup = new FakeLookup();
+  lookup.addAccount(makeAccount({ account_id: 'BC-2', bank: 'BCB', balance }));
+  lookup.addAccount(makeAccount({ account_id: 'BC-3', bank: 'BCB', balance: 90000 }));
+  lookup.addAccount(makeAccount({ account_id: 'BC-4', bank: 'BCB', balance: 90000 }));
+  const start = makeTransfer({
+    ref: 'TX-1', at: '2027-01-01T23:00:00+06:00', amount: 40000, from_account: 'BC-1', to_account: 'BC-2',
+  });
+  lookup.addTransfer(start);
+  lookup.addTransfer(makeTransfer({
+    ref: 'TX-2', at: '2027-01-01T23:10:00+06:00', amount, from_account: 'BC-2', to_account: 'BC-3',
+  }));
+  if (sentOnLater > 0) {
+    lookup.addTransfer(makeTransfer({
+      ref: 'TX-3', at: '2027-01-01T23:20:00+06:00', amount: sentOnLater, from_account: 'BC-2', to_account: 'BC-4',
+    }));
+  }
+  const result = await trace(lookup, [start]);
+  return Object.fromEntries(result.holdings.map((item) => [item.account_id, item.stolen_here]));
+}
+
+test('a small payment from the owner\'s own money is not stolen money', async () => {
+  assert.deepEqual(await afterPayment(44700, 300), { 'BC-2': 40000 });
+  // 45,000 Tk were there at 23:10, although only 4,700 are left now.
+  assert.deepEqual(await afterPayment(4700, 300, 40000), { 'BC-4': 40000 });
+});
+
+test('a payment that is large, not covered or impossible to check still carries stolen money', async () => {
+  assert.deepEqual(await afterPayment(45000, 5000), { 'BC-2': 35000, 'BC-3': 5000 });
+  assert.deepEqual(await afterPayment(39900, 300), { 'BC-2': 39700, 'BC-3': 300 });
+  assert.deepEqual(await afterPayment(undefined, 300), { 'BC-2': 39700, 'BC-3': 300 });
+});
+
+test('on an unconnected bank a small payment stays out only when the two had dealt before', async () => {
+  for (const [dealtBefore, expected] of [[true, [['SK-2', 40000]]], [false, [['SK-2', 39700], ['BC-3', 300]]]] as const) {
+    const lookup = new FakeLookup();
+    lookup.addAccount(makeAccount({ account_id: 'SK-2', bank: 'SKY', view: 'LIMITED', balance: undefined }));
+    lookup.addAccount(makeAccount({ account_id: 'BC-3', bank: 'BCB', balance: 90000 }));
+    const start = makeTransfer({
+      ref: 'TX-1', at: '2027-01-01T23:00:00+06:00', amount: 40000, from_account: 'BC-1', to_account: 'SK-2', to_bank: 'SKY',
+    });
+    lookup.addTransfer(makeTransfer({
+      ref: 'TX-2', at: '2027-01-01T23:10:00+06:00', amount: 300, from_account: 'SK-2', from_bank: 'SKY', to_account: 'BC-3',
+    }), false);
+    lookup.setHistory('SK-2', [
+      { ref: 'TX-2', at: '2027-01-01T23:10:00+06:00', dir: 'OUT', amount: 300, other_bank: 'BCB', dealt_before: dealtBefore },
+    ]);
+    const result = await trace(lookup, [start]);
+    assert.deepEqual(result.holdings.map((item) => [item.account_id, item.stolen_here]), expected);
+  }
+});

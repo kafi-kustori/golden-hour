@@ -9,7 +9,14 @@ import type {
   Transfer,
 } from '../shared/types';
 import type { ReleaseJudgement } from '../shared/brain-api';
-import { assessAccount, isHonestForTrace } from './assess';
+import {
+  ASSESS_CONSTANTS,
+  assessAccount,
+  feesPaidByStudent,
+  isEstablishedTrader,
+  isHonestForTrace,
+  paymentsBeforeTonight,
+} from './assess';
 
 const CASH = 'CASH';
 // People round the amounts they talk about.
@@ -39,10 +46,6 @@ const RELEASE_SYSTEM = [
   'amount is the payment amount in whole Taka, or null.',
   'regular is true when the statement says this payer pays this account regularly, false when it says this was the first time, null when it does not say.',
 ].join('\n');
-
-function parseTime(value: string): number {
-  return Date.parse(value);
-}
 
 /** Bangla names are spelled many ways in English letters (Rahima, Rohima), so only consonants are compared. */
 function nameWords(name: string): Set<string> {
@@ -75,64 +78,36 @@ function chooseReachedTransfers(frozen: Transfer[], accountId: string): Transfer
   return reached.length > 0 ? reached : frozen;
 }
 
-function frozenEffectiveTime(reached: Transfer[]): number | null {
-  const times = reached
-    .map((transfer) => parseTime(transfer.at))
-    .filter((time) => Number.isFinite(time));
-  if (times.length === 0) {
-    return null;
-  }
-  return Math.min(...times);
-}
-
 async function countPriorPayments(
   lookup: Lookup,
   account: Account,
   accountTransfers: AccountTransfer[],
   payers: string[],
   reached: Transfer[],
-): Promise<{ count: number; countUnknown: boolean }> {
-  const payerSet = new Set(payers);
-  const cutoff = frozenEffectiveTime(reached);
-  const priorRefs = new Set<string>();
+  now: string,
+): Promise<{ count: number; byPayer: Map<string, number>; countUnknown: boolean }> {
+  const byPayer = new Map<string, number>();
   let countUnknown = false;
 
-  for (const item of accountTransfers) {
-    if (item.dir !== 'IN') {
-      continue;
-    }
-    if (item.other && payerSet.has(item.other)) {
-      const at = parseTime(item.at);
-      if (cutoff === null || (Number.isFinite(at) && at < cutoff)) {
-        priorRefs.add(item.ref);
-      }
-    }
-  }
+  for (const payer of payers) {
+    const received = accountTransfers.filter((item) => item.dir === 'IN' && item.other === payer);
+    const sent = (await lookup.transfers(payer))
+      .filter((item) => item.dir === 'OUT' && item.other === account.account_id);
+    const prior = paymentsBeforeTonight([...received, ...sent], reached, now);
+    byPayer.set(payer, new Set(prior.map((item) => item.ref)).size);
 
-  if (account.view === 'LIMITED') {
-    for (const transfer of reached) {
-      const matching = accountTransfers.find((item) => item.ref === transfer.ref);
-      if (matching?.dealt_before === true) {
-        priorRefs.add(`dealt:${transfer.ref}`);
+    if (account.view === 'LIMITED' && prior.length === 0) {
+      const tonight = [...sent, ...reached.filter((transfer) => transfer.from_account === payer)].map((item) => item.ref);
+      const dealt = accountTransfers.filter((item) => tonight.includes(item.ref)).map((item) => item.dealt_before);
+      // The first payment of the night makes dealt_before true on the next ones, so one false settles it.
+      if (dealt.includes(true) && !dealt.includes(false)) {
+        byPayer.set(payer, 1);
         countUnknown = true;
       }
     }
   }
 
-  for (const payer of payers) {
-    const payerHistory = await lookup.transfers(payer);
-    for (const item of payerHistory) {
-      if (item.dir !== 'OUT' || item.other !== account.account_id) {
-        continue;
-      }
-      const at = parseTime(item.at);
-      if (cutoff === null || (Number.isFinite(at) && at < cutoff)) {
-        priorRefs.add(item.ref);
-      }
-    }
-  }
-
-  return { count: priorRefs.size, countUnknown };
+  return { count: [...byPayer.values()].reduce((sum, count) => sum + count, 0), byPayer, countUnknown };
 }
 
 export async function judgeRelease(
@@ -141,6 +116,7 @@ export async function judgeRelease(
   ask: {
     account_id: string;
     frozen_refs: string[];
+    reported: Set<string>;
     statement: string;
     ordinary: Policy['ordinary'];
     flagged: Set<string>;
@@ -178,6 +154,11 @@ export async function judgeRelease(
   const frozen = await loadFrozenTransfers(lookup, ask.frozen_refs);
   const reached = chooseReachedTransfers(frozen, ask.account_id);
   const payers = [...new Set(reached.map((transfer) => transfer.from_account))].filter((payer) => payer !== CASH);
+  const reportedPayers = new Set(reached
+    .filter((transfer) => ask.reported.has(transfer.ref))
+    .map((transfer) => transfer.from_account));
+  // The thief knows whom he robbed and of how much, so for a reported payment a right answer proves nothing.
+  const matchWeight = reportedPayers.size > 0 ? 0 : -2;
 
   if (reached.length === 0) {
     unsure.push('No frozen payment transfer could be loaded from bank records.');
@@ -192,7 +173,7 @@ export async function judgeRelease(
       payerMatchedRecord = true;
       signals.push({
         name: 'stated payer matches frozen payment',
-        weight: -2,
+        weight: matchWeight,
         note: `Stated payer account ${statementPayerAccount} matches the frozen payment payer.`,
       });
     } else {
@@ -223,7 +204,7 @@ export async function judgeRelease(
       payerMatchedRecord = true;
       signals.push({
         name: 'stated payer name matches account owner',
-        weight: -2,
+        weight: matchWeight,
         note: `The stated payer "${facts.payer_name}" matches the owner of the paying account.`,
       });
     } else {
@@ -238,7 +219,7 @@ export async function judgeRelease(
     }
   }
 
-  const prior = await countPriorPayments(lookup, account, accountTransfers, payers, reached);
+  const prior = await countPriorPayments(lookup, account, accountTransfers, payers, reached, ask.now);
   const paidBefore = prior.count > 0;
   if (prior.countUnknown) {
     unsure.push('The account has a LIMITED view, so the exact number of prior payments is unknown.');
@@ -253,7 +234,7 @@ export async function judgeRelease(
     signals.push({
       name: 'payer never paid this account before',
       weight: 2,
-      note: 'No earlier payment from this payer to this account was found before the frozen payment.',
+      note: 'No payment from this payer to this account was found from before tonight.',
     });
   }
 
@@ -267,7 +248,7 @@ export async function judgeRelease(
     if (amountMatchedRecord) {
       signals.push({
         name: 'stated amount matches frozen payment',
-        weight: -2,
+        weight: matchWeight,
         note: `Stated amount ${facts.amount} Tk matches the frozen payment of ${reachedTotal} Tk.`,
       });
     } else {
@@ -286,7 +267,7 @@ export async function judgeRelease(
 
   const sourceKind = facts.source_kind.trim().toUpperCase();
   if (facts.regular && !paidBefore) {
-    disagreements.push('The statement says the payer was regular, but the payer never paid this account before.');
+    disagreements.push('The statement says the payer was regular, but the payer never paid this account before tonight.');
     signals.push({
       name: 'stated regularity disagrees with records',
       weight: 3,
@@ -302,7 +283,7 @@ export async function judgeRelease(
 
   if (isSalaryOrRent(sourceKind) && reached.length > 0 && !paidBefore) {
     disagreements.push(
-      `The statement says ${sourceKind}, but this payer had never paid this account before.`,
+      `The statement says ${sourceKind}, but this payer had never paid this account before tonight.`,
     );
     signals.push({
       name: 'salary or rent source not supported by history',
@@ -339,6 +320,8 @@ export async function judgeRelease(
     ask.ordinary,
     ask.flagged,
     ask.now,
+    ask.reported,
+    { feesPaid: await feesPaidByStudent(lookup, account, incomingForAssessment, accountTransfers) },
   );
   for (const note of assessment.unsure) {
     unsure.push(note);
@@ -359,9 +342,14 @@ export async function judgeRelease(
   }
 
   // Records that merely don't contradict the statement are not enough: something must support it.
-  const supported = paidBefore
-    || (payerMatchedRecord && amountMatchedRecord)
-    || isHonestForTrace(assessment);
+  const everyReportedPayerIsRegular = [...reportedPayers].every((payer) => (
+    (prior.byPayer.get(payer) ?? 0) >= ASSESS_CONSTANTS.REGULAR_PRIOR_PAYMENTS
+  ));
+  const supported = reportedPayers.size > 0
+    ? everyReportedPayerIsRegular || isEstablishedTrader(assessment.signals)
+    : paidBefore
+      || (payerMatchedRecord && amountMatchedRecord)
+      || isHonestForTrace(assessment);
   const keep = disagreements.length > 0
     || keepForAssessment
     || reached.length === 0
@@ -378,6 +366,8 @@ export async function judgeRelease(
     }
     if (reached.length === 0) {
       reasons.push('The frozen payment records could not be checked.');
+    } else if (!supported && reportedPayers.size > 0) {
+      reasons.push('The payment was reported as stolen. The records show no regular payments from its sender and no established shop or agent, and a right name or amount proves nothing, because a thief knows both.');
     } else if (!supported) {
       reasons.push('Nothing in the bank records supports the statement.');
     }

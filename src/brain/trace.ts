@@ -2,6 +2,8 @@ import type { Account, AccountTransfer, Holding, Hop, Lookup, TraceResult, Trans
 
 // Six hops beyond the reported transfer is deep enough for the city's laundering patterns.
 export const MAX_TRACE_DEPTH = 6;
+// So small beside the stolen money an account holds, a payment is more likely its owner's shopping.
+const EVERYDAY_SHARE = 0.1;
 const CASH = 'CASH';
 
 export interface ArrivalInfo {
@@ -28,6 +30,7 @@ interface Lot {
 interface AccountState {
   account: Account;
   lots: Lot[];
+  history: AccountTransfer[];
   arrivedBy: string[];
   minDepth: number;
   outgoingScheduled: boolean;
@@ -90,6 +93,32 @@ function alreadyFrozen(account: Account): number {
 }
 
 /**
+ * Is this a small payment that the owner's own money covers? His own money at that moment is the balance
+ * with all later transfers undone, less the stolen money he holds. A LIMITED account shows no balance,
+ * but it says whether the two had dealt before.
+ */
+function isEverydayPayment(state: AccountState, payment: AccountTransfer): boolean {
+  const held = state.lots.reduce((sum, lot) => sum + lot.remaining, 0);
+  if (payment.amount > held * EVERYDAY_SHARE) {
+    return false;
+  }
+  const { account } = state;
+  if (account.view === 'LIMITED') {
+    return payment.dealt_before === true;
+  }
+  if (typeof account.balance !== 'number') {
+    return false;
+  }
+  let balanceBefore = account.balance + payment.amount;
+  for (const item of state.history) {
+    if (parseTime(item.at) > parseTime(payment.at)) {
+      balanceBefore += item.dir === 'OUT' ? item.amount : -item.amount;
+    }
+  }
+  return balanceBefore - held >= payment.amount;
+}
+
+/**
  * Breadth-first, time-ordered trace of stolen money. Every inflow into an account joins one
  * FIFO lot queue, so money from different paths is merged by arrival time. Each transfer is
  * followed once and depth is capped, so loops terminate.
@@ -107,6 +136,7 @@ export async function trace(
   const states = new Map<string, AccountState>();
   const accounts = new Map<string, Account | null>();
   const processedOutgoing = new Set<string>();
+  const startRefs = new Set(starts.map((start) => start.ref));
   const noteOnce = new Set<string>();
   let cashedOut = 0;
   let spentAtHonest = 0;
@@ -151,8 +181,8 @@ export async function trace(
       return;
     }
     state.outgoingScheduled = true;
-    const history = await lookup.transfers(state.account.account_id);
-    const outgoing = history
+    state.history = await lookup.transfers(state.account.account_id);
+    const outgoing = state.history
       .filter((item) => item.dir === 'OUT')
       .map((item) => ({ item, time: parseTime(item.at) }))
       .filter((entry) => entry.time >= earliestTime)
@@ -195,6 +225,7 @@ export async function trace(
       state = {
         account,
         lots: [],
+        history: [],
         arrivedBy: [],
         minDepth: event.depth,
         outgoingScheduled: false,
@@ -228,6 +259,10 @@ export async function trace(
     if (!state) {
       return;
     }
+    const isStart = startRefs.has(event.transfer.ref);
+    if (!isStart && isEverydayPayment(state, event.transfer)) {
+      return;
+    }
 
     let leftToSend = event.transfer.amount;
     let stolen = 0;
@@ -252,7 +287,8 @@ export async function trace(
       stolen += taken;
       sourceDepth = Math.min(sourceDepth, lot.depth);
     }
-    if (stolen <= 0) {
+    // A step that was reported itself has its hop and its arrival already.
+    if (stolen <= 0 || isStart) {
       return;
     }
 

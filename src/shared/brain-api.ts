@@ -4,7 +4,8 @@ import type {
   ReportFacts, Signal, TraceResult, Transfer, Understanding,
 } from './types';
 
-export interface TheftSearch { transfers: Transfer[]; unsure: string[] }
+/** `candidates`: the transfers that fit equally well when the search can't decide. Empty when it decided or found nothing. */
+export interface TheftSearch { transfers: Transfer[]; candidates: Transfer[]; unsure: string[] }
 export interface ClaimJudgement { credible: boolean; confidence: number; signals: Signal[]; unsure: string[] }
 export interface Investigation { trace: TraceResult; assessments: Assessment[]; unsure: string[] }
 export interface EvidenceOnHand {
@@ -38,10 +39,14 @@ export interface Brain {
   planFreeze(policy: Policy, ask: { account_id: string; amount: number; evidence: EvidenceOnHand; victim_transfers: Transfer[]; now: string }): FreezePlan;
   planConfirm(policy: Policy, ask: { freeze_id: string; account_id: string; amount: number; evidence: EvidenceOnHand; victim_transfers: Transfer[] }): ConfirmPlan;
   judgeIdentity(facts: IdentityFacts): { owner: boolean; verified: boolean; reason: string };
-  judgeRelease(llm: Llm, lookup: Lookup, ask: { account_id: string; frozen_refs: string[]; statement: string; ordinary: Policy['ordinary']; flagged: Set<string>; now: string }): Promise<ReleaseJudgement>;
+  /** `reported`: refs of the transfers that somebody reported as stolen in this run, without the steps the trace found. */
+  judgeRelease(llm: Llm, lookup: Lookup, ask: { account_id: string; frozen_refs: string[]; reported: Set<string>; statement: string; ordinary: Policy['ordinary']; flagged: Set<string>; now: string }): Promise<ReleaseJudgement>;
   /** Turn a changed bank document (text, or PDF pages when it has no text) into a Policy; null when it holds no freeze rule. Throws if the result is not valid. */
   readRuleChange(llm: Llm, bank: BankId, documentId: string, effective: string, content: { body: string | null; pages: Buffer[] }, previous: Policy | null): Promise<Policy | null>;
-  /** Pick the few library items that can answer, without the LLM. */
+  /**
+   * Pick the few library items that can answer, without the LLM. The caller must leave out replaced, withdrawn and
+   * not-yet-effective documents, and documents of other issuers than the customer's bank and CITY.
+   */
   selectKnowledge(question: string, bank: BankId, items: KnowledgeItem[]): KnowledgeItem[];
   answerQuestion(llm: Llm, message: MessageEvent, u: Understanding, knowledge: KnowledgeItem[], now: string): Promise<{ reply: string; used: string[]; unsure: string[] }>;
   writeClosing(llm: Llm, facts: { language: Understanding['language']; outcome: string; caller_owns_account: boolean; what_happened: string[]; next_steps: string[] }): Promise<{ message_to_caller: string; report_to_bank: string }>;

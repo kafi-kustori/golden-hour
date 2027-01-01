@@ -20,6 +20,11 @@ function parseTime(value: string): number {
   return Date.parse(value);
 }
 
+async function loadFull(lookup: Lookup, items: AccountTransfer[]): Promise<Transfer[]> {
+  const loaded = await Promise.all(items.map((item) => lookup.transfer(item.ref)));
+  return loaded.filter((transfer): transfer is Transfer => transfer !== null);
+}
+
 function isFromCustomer(transfer: Transfer, customerAccounts: string[]): boolean {
   return customerAccounts.includes(transfer.from_account);
 }
@@ -36,14 +41,18 @@ async function loadReferenced(
 
   if (found.length === 0) {
     unsure.push(`No referenced transfer was found in bank records (${refs.join(', ')}).`);
-    return { transfers: [], unsure };
+    return { transfers: [], candidates: [], unsure };
   }
 
   const companions = await findCompanions(lookup, found, claimedAmount);
-  if (companions.length > 0) {
-    const named = companions.map((transfer) => transfer.ref).join(', ');
+  if (companions.taken.length > 0) {
+    const named = companions.taken.map((transfer) => transfer.ref).join(', ');
     unsure.push(`The caller named only ${refs.join(', ')}. ${named} left the same account minutes apart, to new receivers, so it is treated as part of the theft.`);
-    found.push(...companions);
+    found.push(...companions.taken);
+  }
+  if (companions.left.length > 0) {
+    const others = companions.left.map((item) => `${item.ref} (${item.amount} Tk)`).join(', ');
+    unsure.push(`Other payments left the same account minutes apart, to new receivers, but without the stolen amount it is not known whether they belong to the theft, so they were not added: ${others}.`);
   }
 
   const recordedTotal = found.reduce((sum, transfer) => sum + transfer.amount, 0);
@@ -61,7 +70,7 @@ async function loadReferenced(
     );
   }
 
-  return { transfers: found, unsure };
+  return { transfers: found, candidates: [], unsure };
 }
 
 async function loadFullCandidate(
@@ -72,15 +81,15 @@ async function loadFullCandidate(
   const full = await lookup.transfer(reference);
   if (!full) {
     unsure.push(`The matching outgoing transfer ${reference} could not be loaded from bank records.`);
-    return { transfers: [], unsure };
+    return { transfers: [], candidates: [], unsure };
   }
-  return { transfers: [full], unsure };
+  return { transfers: [full], candidates: [], unsure };
 }
 
-/** The one set of payments that adds up to the amount, or null when there is none or more than one. */
-function onlyCombination(candidates: AccountTransfer[], amount: number, smallest = 2): AccountTransfer[] | null {
+/** Every set of payments that adds up to the amount. */
+function combinations(candidates: AccountTransfer[], amount: number, smallest = 2): AccountTransfer[][] {
   if (candidates.length > MAX_CANDIDATES_TO_COMBINE) {
-    return null;
+    return [];
   }
   const matches: AccountTransfer[][] = [];
   const extend = (start: number, chosen: AccountTransfer[], left: number): void => {
@@ -95,21 +104,22 @@ function onlyCombination(candidates: AccountTransfer[], amount: number, smallest
     }
   };
   extend(0, [], amount);
-  return matches.length === 1 ? matches[0] : null;
+  return matches;
 }
 
 /**
  * Callers often name one payment of several ("they took it twice"). Finds the others: payments from
- * the same account, minutes away from the named one, to receivers it had never paid before.
+ * the same account, minutes away from the named one, to receivers it had never paid before. `left` are
+ * those that may as well be the customer's own.
  */
 async function findCompanions(
   lookup: Lookup,
   named: Transfer[],
   claimedAmount: number | null,
-): Promise<Transfer[]> {
+): Promise<{ taken: Transfer[]; left: AccountTransfer[] }> {
   const missing = claimedAmount === null ? null : claimedAmount - named.reduce((sum, item) => sum + item.amount, 0);
   if (missing !== null && missing <= 0) {
-    return [];
+    return { taken: [], left: [] };
   }
   const [first] = named;
   const firstAt = parseTime(first.at);
@@ -126,12 +136,21 @@ async function findCompanions(
     && Math.abs(parseTime(item.at) - firstAt) <= COMPANION_WINDOW_MS
     && item.amount >= first.amount * COMPANION_MIN_SHARE
   ));
-  const exact = missing === null ? null : onlyCombination(candidates, missing, 1);
+  if (missing === null) {
+    // No amount to check against, so only a payment that repeats the named one is surely the thief's.
+    const repeats = (item: AccountTransfer): boolean => named.some((known) => (
+      known.to_account === item.other || known.amount === item.amount
+    ));
+    return {
+      taken: await loadFull(lookup, candidates.filter(repeats)),
+      left: candidates.filter((item) => !repeats(item)),
+    };
+  }
+  const exact = combinations(candidates, missing, 1);
   const total = candidates.reduce((sum, item) => sum + item.amount, 0);
-  const fits = missing === null || total <= missing * (1 + NEAR_AMOUNT_TOLERANCE);
-  const chosen = exact ?? (fits ? candidates : []);
-  const loaded = await Promise.all(chosen.map((item) => lookup.transfer(item.ref)));
-  return loaded.filter((transfer): transfer is Transfer => transfer !== null);
+  const fits = total <= missing * (1 + NEAR_AMOUNT_TOLERANCE);
+  const chosen = exact.length === 1 ? exact[0] : (fits ? candidates : []);
+  return { taken: await loadFull(lookup, chosen), left: [] };
 }
 
 async function searchTonight(
@@ -157,7 +176,7 @@ async function searchTonight(
 
   if (candidates.length === 0) {
     unsure.push('No outgoing transfer from the accounts in question was found in the last 24 hours.');
-    return { transfers: [], unsure };
+    return { transfers: [], candidates: [], unsure };
   }
 
   const exact = candidates.filter((transfer) => transfer.amount === amount);
@@ -167,26 +186,31 @@ async function searchTonight(
   if (exact.length > 1) {
     const refs = exact.map((transfer) => transfer.ref).join(', ');
     unsure.push(`Several outgoing transfers exactly match ${amount} Tk (${refs}); no transfer was selected.`);
-    return { transfers: [], unsure };
+    return { transfers: [], candidates: await loadFull(lookup, exact), unsure };
   }
 
-  const together = onlyCombination(candidates, amount);
-  if (together) {
-    const loaded = await Promise.all(together.map((transfer) => lookup.transfer(transfer.ref)));
-    const transfers = loaded.filter((transfer): transfer is Transfer => transfer !== null);
-    if (transfers.length === together.length) {
+  const together = combinations(candidates, amount);
+  if (together.length === 1) {
+    const transfers = await loadFull(lookup, together[0]);
+    if (transfers.length === together[0].length) {
       const refs = transfers.map((transfer) => transfer.ref).join(', ');
       unsure.push(`No single transfer is ${amount} Tk, but these add up to it exactly: ${refs}.`);
-      return { transfers, unsure };
+      return { transfers, candidates: [], unsure };
     }
   }
 
   const near = candidates.filter((transfer) => (
     Math.abs(transfer.amount - amount) <= amount * NEAR_AMOUNT_TOLERANCE
   ));
+  if (near.length === 0 && together.length > 1) {
+    const several = [...new Set(together.flat())];
+    const refs = several.map((transfer) => transfer.ref).join(', ');
+    unsure.push(`Several sets of outgoing transfers add up to ${amount} Tk (${refs}); no transfer was selected.`);
+    return { transfers: [], candidates: await loadFull(lookup, several), unsure };
+  }
   if (near.length === 0) {
     unsure.push(`No outgoing transfer in the last 24 hours matched ${amount} Tk exactly or within 10%.`);
-    return { transfers: [], unsure };
+    return { transfers: [], candidates: [], unsure };
   }
 
   const differences = near.map((transfer) => Math.abs(transfer.amount - amount));
@@ -195,7 +219,7 @@ async function searchTonight(
   if (tied.length > 1) {
     const refs = tied.map((transfer) => transfer.ref).join(', ');
     unsure.push(`Several outgoing transfers fit ${amount} Tk equally well (${refs}); no transfer was selected.`);
-    return { transfers: [], unsure };
+    return { transfers: [], candidates: await loadFull(lookup, tied), unsure };
   }
 
   return loadFullCandidate(lookup, tied[0].ref, unsure);
@@ -226,11 +250,12 @@ export async function findTheft(
     }
     // A mistyped id must not lose the case while the amount still points at one transfer.
     const byAmount = await searchTonight(lookup, accounts, claimedAmount, now);
-    return { transfers: byAmount.transfers, unsure: [...referenced.unsure, ...byAmount.unsure] };
+    return { ...byAmount, unsure: [...referenced.unsure, ...byAmount.unsure] };
   }
   if (claimedAmount === null) {
     return {
       transfers: [],
+      candidates: [],
       unsure: ['No transfer reference or amount was given, so no transfer could be selected.'],
     };
   }

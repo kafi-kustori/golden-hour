@@ -3,6 +3,7 @@ import type {
   AccountTransfer,
   ActivityRange,
   Assessment,
+  Lookup,
   MonthTotal,
   Policy,
   Signal,
@@ -34,6 +35,8 @@ export const ASSESS_CONSTANTS = {
   KEEP_CUT_MAX: 0.1,
   WEIGHT_FLAGGED: 2,
   WEIGHT_CASHED_OUT_SOON: 1,
+  // One step further on, this says as much as "the victim's payment went straight here".
+  WEIGHT_FROM_SUSPECT: 2,
   // Honest weights.
   WEIGHT_HONEST_BUSINESS: -5,
   // Full months only: the running month is partly over and can't be compared.
@@ -47,6 +50,8 @@ export const ASSESS_CONSTANTS = {
   REGULAR_PRIOR_PAYMENTS: 2,
   SALARY_RENT_AMOUNT_TOLERANCE: 0.05,
   WEIGHT_SALARY_RENT: -2,
+  // Cancels the two signals that a fee from a new payer can't avoid: "reported" and "first-time payer".
+  WEIGHT_STUDENT_FEE: -4,
   PERCENT_SCALE: 100,
   // Verdict thresholds.
   FREEZE_SCORE: 4,
@@ -66,10 +71,22 @@ const SIGNAL_SIM_CHANGED = 'SIM changed recently';
 const SIGNAL_KEEP_SMALL_CUT = 'passes money on and keeps 1 to 10%';
 const SIGNAL_FLAGGED = 'flagged by another case';
 const SIGNAL_CASHED_OUT = 'cashed out soon after receiving';
+const SIGNAL_FROM_SUSPECT = 'passed on at once by a suspicious account';
 const SIGNAL_HONEST_BUSINESS = 'steady business history';
 const SIGNAL_HONEST_AGENT = 'agent money both ways in earlier months';
 const SIGNAL_REGULAR_PAYER = 'this payer paid regularly before';
 const SIGNAL_SALARY_RENT = 'salary or rent pattern';
+const SIGNAL_STUDENT_FEE = 'student paid a school or university with it';
+
+const EDUCATION_OWNER = /university|college|school|institute|academy|বিশ্ববিদ্যালয়|কলেজ/i;
+
+/** What only the records of other accounts can tell about this one. */
+export interface Links {
+  /** Refs of arrivals that an account judged FREEZE had received less than an hour before. */
+  fromSuspect?: Set<string>;
+  /** Taka that a student's account paid to schools and universities after the money came. */
+  feesPaid?: number;
+}
 
 export interface IncomingFact {
   ref: string;
@@ -77,6 +94,7 @@ export interface IncomingFact {
   amount: number;
   at: string;
   dealtBefore: boolean | undefined;
+  fromSuspect: boolean;
 }
 
 export interface AccountFacts {
@@ -89,9 +107,12 @@ export interface AccountFacts {
   simChanged: string | null | undefined;
   incoming: IncomingFact[];
   transfers: AccountTransfer[];
+  /** The part of `transfers` from before tonight. */
+  history: AccountTransfer[];
   ordinaryRange: ActivityRange | null;
   flagged: boolean;
   namedByVictim: boolean;
+  feesPaid: number;
 }
 
 function parseTime(value: string): number {
@@ -101,6 +122,19 @@ function parseTime(value: string): number {
 function finiteTime(value: string): number | null {
   const parsed = parseTime(value);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * The payments that can speak for somebody: older than a day before the first payment in question. What
+ * happened the same night proves nothing, because a thief can pay one account again and again.
+ */
+export function paymentsBeforeTonight(
+  transfers: AccountTransfer[],
+  inQuestion: Array<{ at: string }>,
+  now: string,
+): AccountTransfer[] {
+  const first = Math.min(parseTime(now), ...inQuestion.map((item) => parseTime(item.at)));
+  return transfers.filter((item) => parseTime(item.at) < first - DAY_MS);
 }
 
 function monthlySorted(monthly: MonthTotal[]): MonthTotal[] {
@@ -146,6 +180,14 @@ function splitMonths(monthly: MonthTotal[], now: string): { earlier: MonthTotal[
   };
 }
 
+/** A real agent takes and pays out money every month. An account lent to a thief has slept for a while. */
+function isWorkingAgent(facts: AccountFacts, earlier: MonthTotal[]): boolean {
+  const [year, month] = facts.now.split('-').map(Number);
+  const lastMonth = month === 1 ? `${year - 1}-12` : `${year}-${String(month - 1).padStart(2, '0')}`;
+  return facts.type === 'AGENT'
+    && earlier.some((entry) => entry.month === lastMonth && entry.in > 0 && entry.out > 0);
+}
+
 function isSteadyMonthly(monthly: MonthTotal[]): boolean {
   if (monthly.length < ASSESS_CONSTANTS.BUSINESS_STEADY_MONTHS) {
     return false;
@@ -167,6 +209,7 @@ export function gatherFacts(
   flagged: Set<string>,
   now: string,
   reported: Set<string>,
+  links: Links,
 ): AccountFacts {
   const type = account.type.toUpperCase();
   const ordinaryRange = ordinary[type] ?? null;
@@ -178,6 +221,7 @@ export function gatherFacts(
       amount: transfer.amount,
       at: transfer.at,
       dealtBefore: related?.dealt_before,
+      fromSuspect: links.fromSuspect?.has(transfer.ref) ?? false,
     };
   });
   return {
@@ -190,9 +234,11 @@ export function gatherFacts(
     simChanged: account.sim_changed,
     incoming: incomingFacts,
     transfers,
+    history: paymentsBeforeTonight(transfers, incoming, now),
     ordinaryRange,
     flagged: flagged.has(account.account_id),
     namedByVictim: incoming.some((transfer) => reported.has(transfer.ref)),
+    feesPaid: links.feesPaid ?? 0,
   };
 }
 
@@ -206,13 +252,17 @@ function summarizePriorPayers(facts: AccountFacts, unsure: string[]): PriorPayme
   const regularPayers: Array<{ payer: string; count: number }> = [];
   const seenRegular = new Set<string>();
   const notes = new Set<string>();
+  // The first payment of the night makes dealt_before true on the next ones, so one false settles it.
+  const newTonight = new Set(facts.incoming
+    .filter((item) => item.dealtBefore === false)
+    .map((item) => item.from || item.ref));
 
   for (const incoming of facts.incoming) {
     if (facts.view === 'LIMITED') {
-      if (incoming.dealtBefore === false) {
-        firstTimePayerKeys.add(incoming.from || incoming.ref);
+      const payer = incoming.from || incoming.ref;
+      if (newTonight.has(payer)) {
+        firstTimePayerKeys.add(payer);
       } else if (incoming.dealtBefore === true) {
-        const payer = incoming.from || incoming.ref;
         if (!seenRegular.has(payer)) {
           seenRegular.add(payer);
           regularPayers.push({ payer, count: 1 });
@@ -232,12 +282,9 @@ function summarizePriorPayers(facts: AccountFacts, unsure: string[]): PriorPayme
       continue;
     }
 
-    const incomingTime = parseTime(incoming.at);
-    const prior = facts.transfers.filter((transfer) => (
+    const prior = facts.history.filter((transfer) => (
       transfer.dir === 'IN'
       && transfer.other === incoming.from
-      && Number.isFinite(parseTime(transfer.at))
-      && parseTime(transfer.at) < incomingTime
     ));
     if (prior.length === 0) {
       firstTimePayerKeys.add(incoming.from || incoming.ref);
@@ -247,6 +294,29 @@ function summarizePriorPayers(facts: AccountFacts, unsure: string[]): PriorPayme
     }
   }
   return { firstTimePayerKeys, regularPayers };
+}
+
+/** Strangers who paid in the last 24 hours, traced or not: one thief collects from several victims. */
+function strangersTonight(facts: AccountFacts, tracedStrangers: Set<string>): number {
+  const since = parseTime(facts.now) - DAY_MS;
+  const known = new Set(facts.history.filter((item) => item.dir === 'IN').map(counterpartyOf));
+  const strangers = new Set(tracedStrangers);
+  for (const item of facts.transfers) {
+    if (item.dir !== 'IN' || !(parseTime(item.at) >= since)) {
+      continue;
+    }
+    if (facts.view === 'LIMITED') {
+      if (item.dealt_before === false) {
+        strangers.add(facts.incoming.find((incoming) => incoming.ref === item.ref)?.from || item.ref);
+      }
+      continue;
+    }
+    const payer = counterpartyOf(item);
+    if (payer && !known.has(payer)) {
+      strangers.add(payer);
+    }
+  }
+  return strangers.size;
 }
 
 interface FlowSummary {
@@ -312,10 +382,9 @@ function hasSalaryRentRecurrence(facts: AccountFacts, incoming: IncomingFact): b
   if (facts.view === 'LIMITED') {
     return false;
   }
-  const prior = facts.transfers.filter((transfer) => (
+  const prior = facts.history.filter((transfer) => (
     transfer.dir === 'IN'
     && transfer.other === incoming.from
-    && transfer.ref !== incoming.ref
   ));
   const months = new Set<string>();
   for (const transfer of prior) {
@@ -367,7 +436,11 @@ export function scoreFacts(facts: AccountFacts): Assessment {
   }
 
   const flow = summarizeFlows(facts);
-  if (flow.received > 0 && flow.leftSoonShare >= C.FAST_OUT_SHARE) {
+  const { earlier, current } = splitMonths(facts.monthly, facts.now);
+  // Strangers pay a working agent all day and he pays it out again, so neither says anything about him.
+  const workingAgent = isWorkingAgent(facts, earlier);
+  const paidFees = flow.received > 0 && facts.feesPaid >= flow.received * C.FAST_OUT_SHARE;
+  if (!workingAgent && !paidFees && flow.received > 0 && flow.leftSoonShare >= C.FAST_OUT_SHARE) {
     signals.push({
       name: SIGNAL_FAST_OUT,
       weight: C.WEIGHT_FAST_OUT,
@@ -384,7 +457,7 @@ export function scoreFacts(facts: AccountFacts): Assessment {
   }
 
   const payers = summarizePriorPayers(facts, unsure);
-  const firstTimeCount = payers.firstTimePayerKeys.size;
+  const firstTimeCount = workingAgent ? 0 : payers.firstTimePayerKeys.size;
   if (firstTimeCount >= 1) {
     signals.push({
       name: SIGNAL_FIRST_TIME,
@@ -392,11 +465,12 @@ export function scoreFacts(facts: AccountFacts): Assessment {
       note: `${firstTimeCount} payer(s) had not paid this account before tonight.`,
     });
   }
-  if (firstTimeCount >= C.SEVERAL_FIRST_TIME_PAYERS) {
+  const strangers = workingAgent ? 0 : strangersTonight(facts, payers.firstTimePayerKeys);
+  if (strangers >= C.SEVERAL_FIRST_TIME_PAYERS) {
     signals.push({
       name: SIGNAL_SEVERAL_FIRST_TIME,
       weight: C.WEIGHT_SEVERAL_FIRST_TIME_PAYERS,
-      note: `${firstTimeCount} different first-time payers sent money tonight.`,
+      note: `${strangers} different first-time payers sent money in the last 24 hours.`,
     });
   }
 
@@ -411,8 +485,7 @@ export function scoreFacts(facts: AccountFacts): Assessment {
     }
   }
 
-  const { earlier, current } = splitMonths(facts.monthly, facts.now);
-  if (current && earlier.length > 0) {
+  if (!paidFees && current && earlier.length > 0) {
     const earlierAverage = earlier.reduce((sum, entry) => sum + entry.in, 0) / earlier.length;
     const spiked = current.in > 0 && current.in >= earlierAverage * C.MONTH_SPIKE_FACTOR;
     if (spiked) {
@@ -451,7 +524,7 @@ export function scoreFacts(facts: AccountFacts): Assessment {
     }
   }
 
-  if (facts.type !== 'AGENT' && flow.received > 0 && flow.keepShare < 1) {
+  if (facts.type !== 'AGENT' && !paidFees && flow.received > 0 && flow.keepShare < 1) {
     if (flow.keepShare >= C.KEEP_CUT_MIN && flow.keepShare <= C.KEEP_CUT_MAX) {
       const kept = Math.round(flow.received * flow.keepShare);
       signals.push({
@@ -470,7 +543,7 @@ export function scoreFacts(facts: AccountFacts): Assessment {
     });
   }
 
-  if (flow.cashedSoon) {
+  if (flow.cashedSoon && !workingAgent) {
     signals.push({
       name: SIGNAL_CASHED_OUT,
       weight: C.WEIGHT_CASHED_OUT_SOON,
@@ -480,7 +553,7 @@ export function scoreFacts(facts: AccountFacts): Assessment {
 
   if (facts.type === 'BUSINESS') {
     const steady = isSteadyMonthly(earlier);
-    const repeated = hasRepeatedCounterparties(facts.transfers);
+    const repeated = hasRepeatedCounterparties(facts.history);
     const openedLongAgo = openedDays !== null && openedDays > C.BUSINESS_OLD_DAYS;
     const repeatedEnough = repeated.distinct >= 1;
     const oldWithRepeats = openedLongAgo && repeatedEnough;
@@ -500,15 +573,31 @@ export function scoreFacts(facts: AccountFacts): Assessment {
     }
   }
 
-  if (facts.type === 'AGENT') {
+  if (workingAgent) {
     const bothWaysMonths = earlier.filter((entry) => entry.in > 0 && entry.out > 0).length;
-    if (bothWaysMonths > 0) {
-      signals.push({
-        name: SIGNAL_HONEST_AGENT,
-        weight: C.WEIGHT_HONEST_AGENT,
-        note: `AGENT had money coming in and going out in ${bothWaysMonths} earlier month(s).`,
-      });
-    }
+    signals.push({
+      name: SIGNAL_HONEST_AGENT,
+      weight: C.WEIGHT_HONEST_AGENT,
+      note: `AGENT had money coming in and going out in ${bothWaysMonths} earlier month(s), last month included.`,
+    });
+  }
+
+  // Thieves shop and cash out too, so this says nothing about an established shop or agent.
+  const fromSuspect = facts.incoming.find((item) => item.fromSuspect);
+  if (fromSuspect && !isEstablishedTrader(signals)) {
+    signals.push({
+      name: SIGNAL_FROM_SUSPECT,
+      weight: C.WEIGHT_FROM_SUSPECT,
+      note: `${fromSuspect.from}, itself judged FREEZE, sent ${fromSuspect.amount} Tk here within ${C.FAST_OUT_MINUTES} minutes of receiving the money.`,
+    });
+  }
+
+  if (paidFees) {
+    signals.push({
+      name: SIGNAL_STUDENT_FEE,
+      weight: C.WEIGHT_STUDENT_FEE,
+      note: `${facts.feesPaid} Tk went on to an account whose owner, by the bank's record, is a school or university.`,
+    });
   }
 
   if (payers.regularPayers.length > 0 && facts.view === 'FULL') {
@@ -571,9 +660,44 @@ export function assessAccount(
   flagged: Set<string>,
   now: string,
   reported: Set<string> = new Set(),
+  links: Links = {},
 ): Assessment {
-  const facts = gatherFacts(account, incoming, transfers, ordinary, flagged, now, reported);
+  const facts = gatherFacts(account, incoming, transfers, ordinary, flagged, now, reported, links);
   return scoreFacts(facts);
+}
+
+/**
+ * What a student's account paid to schools and universities after the money came. Only the owner on the
+ * bank's record of the receiving account counts, because the sender writes the memo.
+ */
+export async function feesPaidByStudent(
+  lookup: Lookup,
+  account: Account,
+  incoming: Transfer[],
+  transfers: AccountTransfer[],
+): Promise<number> {
+  if (account.type.toUpperCase() !== 'STUDENT') {
+    return 0;
+  }
+  const first = Math.min(...incoming.map((item) => parseTime(item.at)));
+  const later = transfers.filter((item) => item.dir === 'OUT' && parseTime(item.at) >= first);
+  let paid = 0;
+  for (const item of later) {
+    const receiver = item.other ?? (await lookup.transfer(item.ref))?.to_account;
+    const owner = receiver && receiver !== 'CASH' ? (await lookup.account(receiver))?.owner : undefined;
+    // NFC, because the last letter of the Bangla word for university can be stored in two ways.
+    if (owner && EDUCATION_OWNER.test(owner.normalize('NFC'))) {
+      paid += item.amount;
+    }
+  }
+  return paid;
+}
+
+/** A shop or an agent whose earlier months show real trade. */
+export function isEstablishedTrader(signals: Signal[]): boolean {
+  return signals.some((signal) => (
+    signal.name === SIGNAL_HONEST_BUSINESS || signal.name === SIGNAL_HONEST_AGENT
+  ));
 }
 
 /** Honest for the trace means LEAVE with at least one honest signal of -3 or stronger. */
