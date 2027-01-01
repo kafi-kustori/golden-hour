@@ -92,6 +92,12 @@ export const api = {
   setOfficerStatus: (id: string, status: Extract<UserStatus, 'APPROVED' | 'SUSPENDED'>) =>
     request<Officer>('POST', `/api/admin/officers/${encodeURIComponent(id)}/status`, { status }),
   adminBanks: () => request<AdminBank[]>('GET', '/api/admin/banks'),
+  setBankStatus: (id: string, status: AdminBank['status']) =>
+    request<{ id: string; name: string; status: AdminBank['status'] }>(
+      'POST',
+      `/api/admin/banks/${encodeURIComponent(id)}/status`,
+      { status },
+    ),
   adminFailures: () => request<Failures>('GET', '/api/admin/failures'),
   adminLive: () => request<Live>('GET', '/api/admin/live'),
 };

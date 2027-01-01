@@ -56,6 +56,16 @@ function sessionCookieOptions() {
 export type UserRole = 'ADMIN' | 'OFFICER';
 export type UserStatus = 'PENDING' | 'APPROVED' | 'SUSPENDED';
 
+/** A suspended bank closes its officers' portal without changing their stored status. */
+export function effectiveStatus(
+  role: UserRole,
+  status: UserStatus,
+  bankPortalStatus: string | null | undefined,
+): UserStatus {
+  if (role === 'OFFICER' && bankPortalStatus === 'SUSPENDED') return 'SUSPENDED';
+  return status;
+}
+
 export interface SessionUser {
   id: string;
   email: string;
@@ -197,7 +207,7 @@ export async function loadSessionUser(req: FastifyRequest, db: pg.Pool): Promise
   const token = sessionTokenFrom(req);
   if (!token) return null;
   const { rows } = await db.query(
-    `select u.id, u.email, u.name, u.role, u.bank, u.status, b.name as bank_name
+    `select u.id, u.email, u.name, u.role, u.bank, u.status, b.name as bank_name, b.portal_status
      from sessions s
      join users u on u.id = s.user_id
      left join banks b on b.id = u.bank
@@ -213,7 +223,7 @@ export async function loadSessionUser(req: FastifyRequest, db: pg.Pool): Promise
     role: row.role,
     bank: row.bank,
     bankName: row.bank_name,
-    status: row.status,
+    status: effectiveStatus(row.role, row.status, row.portal_status),
   };
 }
 
@@ -307,7 +317,7 @@ export async function registerAuth(
     const { email, password } = parsed.data;
 
     const { rows } = await db.query(
-      `select u.id, u.email, u.name, u.password_hash, u.role, u.bank, u.status, b.name as bank_name
+      `select u.id, u.email, u.name, u.password_hash, u.role, u.bank, u.status, b.name as bank_name, b.portal_status
        from users u
        left join banks b on b.id = u.bank
        where lower(u.email) = $1`,
@@ -329,7 +339,7 @@ export async function registerAuth(
         role: row.role,
         bank: row.bank,
         bankName: row.bank_name,
-        status: row.status,
+        status: effectiveStatus(row.role, row.status, row.portal_status),
       },
     });
   });
