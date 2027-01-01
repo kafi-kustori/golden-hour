@@ -31,7 +31,7 @@ class FakeDb {
 
 test('findPhoneColumns searches the listed columns and passes the pattern as a parameter', async () => {
   const db = new FakeDb();
-  const found = await findPhoneColumns(db as unknown as Queryable);
+  await findPhoneColumns(db as unknown as Queryable);
   assert.equal(db.calls.length, 1 + COLUMNS.length);
   for (const call of db.calls) {
     assert.ok(call.sql.trim().toLowerCase().startsWith('select'), call.sql);

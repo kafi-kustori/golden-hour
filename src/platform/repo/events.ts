@@ -23,13 +23,16 @@ function storable(value: unknown): unknown {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [storable(key), storable(item)]));
 }
 
-/** jsonb holds neither a NUL nor half a surrogate pair, and a saved event never holds a phone number. */
+/**
+ * jsonb holds neither a NUL nor half a surrogate pair, so an event with one could never be saved.
+ * Phone numbers go too: everything after this, case_messages included, reads the saved event.
+ */
 export function cleanEvent(event: CityEvent): CityEvent {
-  const clean = storable(event) as CityEvent;
-  const scrubbed = withoutPhones(clean) as CityEvent;
-  // The token is a credential; a changed one would cut the bank off.
-  if ('token' in clean) scrubbed.token = clean.token;
-  return scrubbed;
+  const stored = storable(event) as CityEvent;
+  const clean = withoutPhones(stored);
+  // A bank's token is a credential, so not one character of it may change.
+  if ('token' in stored) clean.token = stored.token;
+  return clean;
 }
 
 /** Returns true when the event was new; a repeat of (run, n) is ignored. */
