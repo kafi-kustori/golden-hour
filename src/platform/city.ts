@@ -355,6 +355,8 @@ export class CityClient {
     if (opts.body !== undefined) init.body = JSON.stringify(opts.body);
 
     const retryUnknown = method === 'GET' || opts.action === true;
+    // A try that got no answer may have worked, and a refusal of a later try does not change that.
+    let maybeDone = false;
 
     for (let attempt = 1; attempt <= this.maxTries; attempt++) {
       await this.rateLimits.forRun(opts.run).acquire(opts.priority ?? 1);
@@ -363,12 +365,13 @@ export class CityClient {
       try {
         res = await this.fetchWithTimeout(url, init);
       } catch (error) {
+        maybeDone = true;
         const timedOut = error instanceof RequestTimeout;
         const cityError = new CityError(
           0,
           timedOut ? 'TIMEOUT' : 'NETWORK',
           timedOut ? 'City request timed out' : `City request failed: ${messageOf(error)}`,
-          true,
+          maybeDone,
         );
         if (retryUnknown && attempt < this.maxTries) {
           await this.sleep(backoffMs(attempt));
@@ -390,15 +393,16 @@ export class CityClient {
         }
       }
 
+      if (res.status === 504) maybeDone = true;
       const { code, message } = parseErrorBody(text, res.status);
       const retryable = res.status === 429 || res.status === 503 || (res.status === 504 && retryUnknown);
       if (retryable && attempt < this.maxTries) {
         await this.sleep(backoffMs(attempt));
         continue;
       }
-      throw new CityError(res.status, code, message, res.status === 504);
+      throw new CityError(res.status, code, message, maybeDone);
     }
 
-    throw new CityError(0, 'NETWORK', 'City request failed', true);
+    throw new CityError(0, 'NETWORK', 'City request failed', maybeDone);
   }
 }

@@ -204,16 +204,16 @@ export function createLlm(deps: LlmDeps): LlmFactory {
       });
       if (!res.ok) throw new Error(`LLM HTTP ${res.status}: ${res.text.slice(0, 300)}`);
       const body = JSON.parse(res.text) as ChatCompletionResponse;
-      const content = body?.choices?.[0]?.message?.content;
-      if (typeof content !== 'string') throw new Error('LLM response has no message content');
-      const usage = body.usage ?? {};
-      return {
-        ok: true,
-        content,
+      // An answer without text is paid for too, so its tokens count.
+      const usage = body?.usage ?? {};
+      const spent = {
         inputTokens: tokenCount(usage.prompt_tokens ?? usage.input_tokens),
         outputTokens: tokenCount(usage.completion_tokens ?? usage.output_tokens),
         ms: Date.now() - started,
       };
+      const content = body?.choices?.[0]?.message?.content;
+      if (typeof content !== 'string') return { ok: false, error: 'LLM response has no message content', ...spent };
+      return { ok: true, content, ...spent };
     } catch (error) {
       return {
         ok: false,

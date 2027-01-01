@@ -125,3 +125,53 @@ test('a body that never arrives times out instead of hanging the case', async ()
   });
   await assert.rejects(city.getRun('R-1'), (error: unknown) => error instanceof CityError && error.code === 'TIMEOUT');
 });
+
+test('a refusal after an unanswered try is still unknown, because the first try may have worked', async () => {
+  const unanswered: FetchLike[] = [
+    async () => json({ error: 'BANK_TIMEOUT', message: 'may have worked' }, 504),
+    async () => { throw new TypeError('fetch failed'); },
+    () => new Promise<Response>(() => {}),
+  ];
+  for (const firstTry of unanswered) {
+    for (const status of [400, 409, 429, 503]) {
+      let count = 0;
+      const city = new CityClient({
+        baseUrl: 'http://city.test',
+        key: 'k',
+        timeoutMs: 20,
+        maxTries: 3,
+        rateLimitOptions: { burst: 3 },
+        sleep: async () => {},
+        fetch: (url, init) => {
+          count += 1;
+          return count === 1 ? firstTry(url, init) : Promise.resolve(json({ error: 'REFUSED', message: 'no' }, status));
+        },
+      });
+      await assert.rejects(
+        () => city.startAction('R-1', 'K-1', { type: 'LIST_REQUESTS' }, 'action-uuid'),
+        (error: unknown) => {
+          assert.ok(error instanceof CityError);
+          assert.deepEqual([error.status, error.code, error.unknown], [status, 'REFUSED', true]);
+          return true;
+        },
+      );
+    }
+  }
+});
+
+test('a refusal of every try is definite', async () => {
+  for (const status of [400, 409, 429, 503]) {
+    const city = new CityClient({
+      baseUrl: 'http://city.test',
+      key: 'k',
+      maxTries: 3,
+      rateLimitOptions: { burst: 3 },
+      sleep: async () => {},
+      fetch: async () => json({ error: 'REFUSED', message: 'no' }, status),
+    });
+    await assert.rejects(
+      () => city.startAction('R-1', 'K-1', { type: 'LIST_REQUESTS' }, 'action-uuid'),
+      (error: unknown) => error instanceof CityError && error.status === status && error.unknown === false,
+    );
+  }
+});

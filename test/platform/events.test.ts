@@ -15,11 +15,16 @@ interface FakeRun {
   created_at: number;
 }
 
+/** PostgreSQL refuses a NUL, and in jsonb also the escapes of a NUL or of half a surrogate pair. */
+const UNSTORABLE = /\u0000|\\u0000|\\ud[89a-f]/;
+
 class FakeDb {
   runs: FakeRun[] = [];
   runBanks: Array<{ run: string; bank: string; token: string }> = [];
   events: Array<{ run: string; n: number; kind: string; at: string; payload: unknown }> = [];
   failOnSave = false;
+  failOnRollback = false;
+  released: unknown[] = [];
   locksTaken = 0;
   private nextRun = 1;
   private nextTime = 1;
@@ -32,13 +37,17 @@ class FakeDb {
 
   private client = {
     query: async (sql: string, params: unknown[] = []) => this.query(sql, params),
-    release: () => {},
+    release: (destroy?: unknown) => { this.released.push(destroy); },
   };
 
   async query(sql: string, params: unknown[] = []) {
     const text = sql.trim().toLowerCase();
     const ok = (rows: unknown[], rowCount = rows.length) => ({ rows, rowCount });
 
+    if (params.some((param) => typeof param === 'string' && UNSTORABLE.test(param))) {
+      throw new Error('unsupported Unicode escape sequence');
+    }
+    if (text === 'rollback' && this.failOnRollback) throw new Error('Query read timeout');
     if (text === 'begin' || text === 'commit' || text === 'rollback') return ok([]);
     if (text.startsWith('select pg_advisory_xact_lock')) {
       this.locksTaken += 1;
@@ -235,6 +244,59 @@ test('answers 500 when saving fails so the city retries', async () => {
   assert.equal(res.statusCode, 500);
   await flush();
   assert.equal(savedCalls, 0);
+  await app.close();
+});
+
+test('a connection whose transaction may still be open is not used again', async () => {
+  const db = new FakeDb();
+  db.failOnSave = true;
+  const app = buildApp(db);
+  await app.inject({ method: 'POST', url: '/events', headers, payload: event() });
+  db.failOnRollback = true;
+  await app.inject({ method: 'POST', url: '/events', headers, payload: event() });
+  assert.deepEqual(db.released, [false, true]);
+  await app.close();
+});
+
+test('characters that the database cannot store do not make an event fail for ever', async () => {
+  const db = new FakeDb();
+  const app = buildApp(db);
+  const joined = await app.inject({
+    method: 'POST',
+    url: '/events',
+    headers,
+    payload: event({ name: 'Byte\u0000 City Bank' }),
+  });
+  const message = await app.inject({
+    method: 'POST',
+    url: '/events',
+    headers,
+    payload: event({
+      n: 2,
+      kind: 'MESSAGE',
+      text: 'taka\u0000 gese \ud83d',
+      customer: { name: 'Rahima \u{1f600}', accounts: ['BC-1029\udc00'] },
+      'odd\u0000field': null,
+    }),
+  });
+  assert.deepEqual([joined.statusCode, message.statusCode], [200, 200]);
+  const [first, second] = db.events.map((saved) => saved.payload as Record<string, unknown>);
+  assert.equal(first.name, 'Byte City Bank');
+  assert.equal(second.text, 'taka gese \ufffd');
+  assert.deepEqual(second.customer, { name: 'Rahima \u{1f600}', accounts: ['BC-1029\ufffd'] });
+  assert.equal(second.oddfield, null);
+  await app.close();
+});
+
+test('a BANK_JOINED sent again after the run ended changes nothing', async () => {
+  const db = new FakeDb();
+  const app = buildApp(db);
+  await app.inject({ method: 'POST', url: '/events', headers, payload: event() });
+  db.runs[0].status = 'ENDED';
+  const again = await app.inject({ method: 'POST', url: '/events', headers, payload: event() });
+  assert.equal(again.statusCode, 200);
+  assert.deepEqual(db.runs.map((run) => run.status), ['ENDED']);
+  assert.equal(db.events.length, 1);
   await app.close();
 });
 
