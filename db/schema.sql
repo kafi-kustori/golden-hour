@@ -144,6 +144,20 @@ create table if not exists notices (
   updated_by uuid references users(id), updated_at timestamptz not null default now()
 );
 
+-- What an officer says a decision should have been, and why. Later cases at the same bank use it.
+create table if not exists corrections (
+  id uuid primary key default gen_random_uuid(),
+  case_id uuid not null references cases(id) on delete cascade,
+  bank text not null references banks(id),           -- the bank of the account
+  account_id text not null, account_type text not null,
+  decided text not null check (decided in ('FREEZE','WATCH','LEAVE')),   -- what the system said on its own
+  should_be text not null check (should_be in ('FREEZE','WATCH','LEAVE')),
+  signals jsonb not null default '[]',               -- {name, weight}[] at that time
+  reason text not null,
+  created_by uuid references users(id), created_at timestamptz not null default now(),
+  unique (case_id, account_id)
+);
+
 -- Supabase exposes `public` over its own REST API. RLS with no policy closes that door;
 -- our server connects as the table owner and is not affected.
 do $$ declare t text; begin

@@ -5,6 +5,8 @@ export interface PolledState<T> {
   error: string | null;
   loading: boolean;
   reload: () => void;
+  /** Loads again in the background and keeps what is on screen. */
+  refresh: () => Promise<void>;
 }
 
 /**
@@ -21,6 +23,7 @@ export function usePolled<T>(loader: () => Promise<T>, deps: readonly unknown[],
   const [version, setVersion] = useState(0);
   const loaderRef = useRef(loader);
   loaderRef.current = loader;
+  const refreshRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
     let cancelled = false;
@@ -41,6 +44,7 @@ export function usePolled<T>(loader: () => Promise<T>, deps: readonly unknown[],
       }
     };
 
+    refreshRef.current = () => run(true);
     void run(false);
     const id = pollMs > 0 ? window.setInterval(() => void run(true), pollMs) : undefined;
     return () => {
@@ -49,5 +53,5 @@ export function usePolled<T>(loader: () => Promise<T>, deps: readonly unknown[],
     };
   }, [...deps, version, pollMs]);
 
-  return { ...state, reload: () => setVersion((v) => v + 1) };
+  return { ...state, reload: () => setVersion((v) => v + 1), refresh: () => refreshRef.current() };
 }

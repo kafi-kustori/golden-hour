@@ -84,7 +84,7 @@ function callerPattern(caller: Caller): RegExp | null {
 }
 
 /** Masks the account ids of other banks for every officer; a HOLDER also never reads who the caller is. */
-function textFilter(viewer: Viewer, role: ResolvedRole, caller: Caller): (text: string) => string {
+export function textFilter(viewer: Viewer, role: ResolvedRole, caller: Caller): (text: string) => string {
   if (role === 'ADMIN') return (text) => text;
   const callerText = role === 'HOLDER' ? callerPattern(caller) : null;
   return (text) => {

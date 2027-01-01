@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import test from 'node:test';
 import Fastify from 'fastify';
@@ -483,5 +484,144 @@ test('a receiving bank learns neither the caller nor full account ids of other b
     }
   } finally {
     await app.close();
+  }
+});
+
+const CORRECTED_CASE = '33333333-3333-4333-8333-333333333333';
+const UNKNOWN_ID = '44444444-4444-4444-8444-444444444444';
+
+/** Case K-1 (caller at BCB, money at NEON and DOEL) with its decisions, on a database that runs the real queries. */
+async function correctionsPortal() {
+  const db = new DatabaseSync(':memory:');
+  db.function('now', () => new Date().toISOString());
+  db.function('gen_random_uuid', () => randomUUID());
+  db.exec(`
+    create table cases (id, customer_id, customer_name, home_bank, opened_at default '2027-01-01', updated_at default '2027-01-01');
+    create table steps (id integer primary key, case_id, at default '2027-01-01', city_at, kind, title, detail, result, bank, documents, evidence, data);
+    create table users (id, name);
+    create table corrections (id default (gen_random_uuid()), case_id, bank, account_id, account_type, decided, should_be,
+      signals, reason, created_by, created_at default (now()), unique (case_id, account_id));
+    insert into cases (id, customer_id, customer_name, home_bank) values ('${CORRECTED_CASE}', 'C-118', 'Rahima Khatun', 'BCB');
+    insert into users values ('${PENDING_USER.id}', '${PENDING_USER.name}');
+  `);
+  const judge = (bank: string, account_id: string, verdict: string, more = {}) => {
+    const signals = [{ name: 'first-time payer tonight', weight: 2, note: 'BC-1029 never paid before.' }];
+    db.prepare("insert into steps (case_id, kind, bank, data) values (?, 'ASSESS', ?, ?)")
+      .run(CORRECTED_CASE, bank, JSON.stringify({ account_id, verdict, score: 5, signals, account_type: 'PERSONAL', ...more }));
+  };
+  judge('NEON', 'NB-4471', 'WATCH');
+  judge('NEON', 'NB-4471', 'FREEZE');
+  judge('NEON', 'NB-7000', 'WATCH', { correction: { decided: 'FREEZE' } });
+  judge('DOEL', 'DW-0390', 'FREEZE');
+
+  const tokens = {
+    neon: newSessionToken(), bcb: newSessionToken(), sky: newSessionToken(), pending: newSessionToken(), admin: newSessionToken(),
+  };
+  const caseBanks = [['BCB', 'HOME'], ['NEON', 'HOLDER'], ['DOEL', 'HOLDER']];
+  const { pool } = fakePool([
+    signedIn({
+      [tokens.neon]: officerOf('NEON'),
+      [tokens.bcb]: officerOf('BCB'),
+      [tokens.sky]: officerOf('SKY'),
+      [tokens.pending]: PENDING_USER,
+      [tokens.admin]: ADMIN_USER,
+    }),
+    (sql, params) => {
+      if (sql.includes('from case_banks where')) {
+        return { rows: caseBanks.map(([bank, role]) => ({ case_id: CORRECTED_CASE, bank, role })), rowCount: 3 };
+      }
+      if (!/(from|into) (cases|steps|corrections)\s/.test(sql)) return undefined;
+      const { rows, rowCount } = runSql(db, sql, params);
+      return { rows: rows.map((row) => (typeof row.data === 'string' ? { ...row, data: JSON.parse(row.data) } : row)), rowCount };
+    },
+  ]);
+  const app = Fastify();
+  await registerPortal(app, pool);
+  await app.ready();
+
+  type Who = keyof typeof tokens;
+  const send = async (who: Who, method: 'GET' | 'POST' | 'DELETE', url: string, payload?: object) => {
+    const res = await app.inject({ method, url, cookies: { [SESSION_COOKIE]: tokens[who] }, payload });
+    return { code: res.statusCode, body: res.json() };
+  };
+  return {
+    correct: (who: Who, account_id: string, change: object = {}, caseId = CORRECTED_CASE) =>
+      send(who, 'POST', `/api/cases/${caseId}/corrections`, { account_id, should_be: 'LEAVE', reason: 'Monthly rent', ...change }),
+    remove: async (who: Who, id: string) => (await send(who, 'DELETE', `/api/corrections/${id}`)).code,
+    seenBy: async (who: Who) =>
+      (await send(who, 'GET', `/api/cases/${CORRECTED_CASE}`)).body.corrections.map((item: { accountId: string }) => item.accountId),
+    saved: () => db.prepare('select * from corrections order by account_id').all(),
+    close: async () => {
+      await app.close();
+      db.close();
+    },
+  };
+}
+
+test('an officer corrects only decisions about accounts of their own bank, on cases it may open', async () => {
+  const portal = await correctionsPortal();
+  try {
+    assert.equal((await portal.correct('sky', 'NB-4471')).code, 404, 'SKY has no part in this case');
+    assert.equal((await portal.correct('admin', 'NB-4471', {}, UNKNOWN_ID)).code, 404);
+    assert.equal((await portal.correct('neon', 'NB-4471', {}, 'K-1')).code, 404);
+    assert.equal((await portal.correct('pending', 'NB-4471')).code, 403);
+
+    const unknown = await portal.correct('neon', 'NB-9999');
+    assert.equal(unknown.code, 409);
+    assert.deepEqual(await portal.correct('neon', 'DW-0390'), unknown, 'the account of another bank looks like an unknown one');
+    assert.equal((await portal.correct('bcb', 'NB-4471')).code, 409, "not even for the caller's bank");
+
+    for (const bad of [{ reason: '  ' }, { reason: 'x'.repeat(501) }, { should_be: 'FREEZE' }, { should_be: 'CLOSE' }]) {
+      assert.equal((await portal.correct('neon', 'NB-4471', bad)).code, 400, JSON.stringify(bad).slice(0, 40));
+    }
+    assert.deepEqual(portal.saved(), []);
+
+    const made = await portal.correct('neon', 'NB-4471', { decided: 'LEAVE', signals: [], bank: 'DOEL', account_type: 'AGENT' });
+    assert.equal(made.code, 201);
+    assert.equal(made.body.createdByName, PENDING_USER.name);
+    const { id, created_at, ...row } = portal.saved()[0];
+    assert.deepEqual(row, {
+      case_id: CORRECTED_CASE, bank: 'NEON', account_id: 'NB-4471', account_type: 'PERSONAL', decided: 'FREEZE', should_be: 'LEAVE',
+      signals: '[{"name":"first-time payer tonight","weight":2}]', reason: 'Monthly rent', created_by: PENDING_USER.id,
+    }, 'everything but the correction itself comes from the newest step');
+  } finally {
+    await portal.close();
+  }
+});
+
+test('a correction is seen and removed only by its own bank and an admin', async () => {
+  const portal = await correctionsPortal();
+  try {
+    const { id } = (await portal.correct('neon', 'NB-4471')).body;
+    await portal.correct('admin', 'DW-0390');
+    assert.deepEqual(await portal.seenBy('neon'), ['NB-4471']);
+    assert.deepEqual(await portal.seenBy('bcb'), []);
+    assert.deepEqual((await portal.seenBy('admin')).sort(), ['DW-0390', 'NB-4471']);
+
+    assert.equal(await portal.remove('bcb', id), 404);
+    assert.equal(await portal.remove('neon', 'not-an-id'), 404);
+    assert.equal(await portal.remove('neon', id), 200);
+    assert.equal(await portal.remove('neon', id), 404);
+    const [left] = portal.saved();
+    assert.equal(left.account_id, 'DW-0390');
+    assert.equal(await portal.remove('neon', String(left.id)), 404, 'DOEL owns it');
+    assert.equal(await portal.remove('admin', String(left.id)), 200);
+  } finally {
+    await portal.close();
+  }
+});
+
+test("a second correction replaces the first, keeps the system's own verdict, and tells a bank no more than it may know", async () => {
+  const portal = await correctionsPortal();
+  try {
+    await portal.correct('neon', 'NB-7000');
+    const reason = 'Rahima Khatun paid NB-7000 from BC-1029 before, call 01712345678';
+    const { body } = await portal.correct('admin', 'NB-7000', { should_be: 'FREEZE', reason });
+    assert.equal(body.reason, 'the caller paid NB-7000 from BC-**29 before, call [redacted]');
+    const rows = portal.saved();
+    assert.equal(rows.length, 1);
+    assert.deepEqual([rows[0].decided, rows[0].should_be], ['FREEZE', 'FREEZE'], 'WATCH came from an earlier correction');
+  } finally {
+    await portal.close();
   }
 });

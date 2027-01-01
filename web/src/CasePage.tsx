@@ -29,7 +29,7 @@ export function CasePage({
   banks: Record<string, string>;
   backTo: string;
 }) {
-  const { data, error, loading, reload } = usePolled(() => api.caseDetail(caseId), [caseId], 5_000);
+  const { data, error, loading, reload, refresh } = usePolled(() => api.caseDetail(caseId), [caseId], 5_000);
 
   if (loading && !data) return <Loading label="Loading case…" />;
   if (error && !data) {
@@ -47,7 +47,7 @@ export function CasePage({
   if (!data) return null;
 
   return (
-    <CaseView data={data} banks={banks} backTo={backTo} refreshError={error} />
+    <CaseView data={data} banks={banks} backTo={backTo} refreshError={error} onCorrected={refresh} />
   );
 }
 
@@ -56,11 +56,13 @@ function CaseView({
   banks,
   backTo,
   refreshError,
+  onCorrected,
 }: {
   data: CaseDetail;
   banks: Record<string, string>;
   backTo: string;
   refreshError: string | null;
+  onCorrected: () => Promise<void>;
 }) {
   const hiddenMessages = data.role === 'HOLDER';
   const caseLabel = data.cityCaseId ?? data.id.slice(0, 8);
@@ -166,7 +168,13 @@ function CaseView({
           <h2 id="timeline-heading">Timeline</h2>
           <span className="muted small">City time, Asia/Dhaka · oldest first</span>
         </div>
-        <StepList steps={data.steps} banks={banks} />
+        <StepList
+          steps={data.steps}
+          banks={banks}
+          caseId={data.id}
+          corrections={data.corrections}
+          onCorrected={onCorrected}
+        />
       </section>
 
       <section aria-labelledby="messages-heading">
