@@ -22,6 +22,9 @@ interface FakeRun {
   created_at: Date;
 }
 
+/** PostgreSQL refuses half a surrogate pair and a NUL, which JSON.stringify writes as these escapes. */
+const UNSTORABLE = /\\u0000|\\ud[89a-f]/;
+
 class FakeDb {
   runs: FakeRun[];
   events: Array<{ run: string; n: number; kind: string; at: string; payload: CityEvent }> = [];
@@ -48,6 +51,8 @@ class FakeDb {
     }
     if (text.startsWith('insert into events')) {
       const [run, n, kind, at, payload] = params as [string, number, string, string, string];
+      if (Number.isNaN(Date.parse(at))) throw new Error('invalid input syntax for type timestamp');
+      if (UNSTORABLE.test(payload)) throw new Error('unsupported Unicode escape sequence');
       if (!this.events.some((e) => e.run === run && e.n === n)) {
         this.events.push({ run, n, kind, at, payload: JSON.parse(payload) });
         return ok([{ n }], 1);
@@ -128,4 +133,56 @@ test('recover catches up missing events, processes them and marks ended runs', a
   assert.deepEqual(db.events.filter((e) => e.run === 'run-1').map((e) => e.n), [1, 2, 3]);
   assert.deepEqual(db.runBanks, [{ run: 'run-1', bank: 'BCB', token: 'tok' }]);
   assert.deepEqual(processed, ['run-1']);
+});
+
+test('an event that cannot be saved is logged and does not block the ones after it', async () => {
+  const db = new FakeDb([makeRun('run-1', 'R-1', 'RUNNING')]);
+  const at = '2027-01-01T23:00:00+06:00';
+  const city = {
+    inbox: async () => [
+      { run_id: 'R-1', n: 1, kind: 'MESSAGE', at: 'not a time', text: 'one' },
+      { run_id: 'R-1', n: 2, kind: 'MESSAGE', at, text: 'taka\u0000 gese \ud83d' },
+      { run_id: 'R-1', n: 3, kind: 'MESSAGE', at, text: 'three' },
+    ] as CityEvent[],
+    getRun: async () => ({ status: 'RUNNING' }),
+  } as unknown as CityClient;
+  const processed: string[] = [];
+  const lines: string[] = [];
+  const recovery = createRecovery({
+    db: db as unknown as Db,
+    city,
+    processor: { enqueue: async (runId: string) => { processed.push(runId); } } as unknown as Processor,
+    cityUrl: 'http://city.test',
+    log: createLogger((line) => lines.push(line)),
+  });
+
+  await recovery.recover();
+
+  assert.deepEqual(db.events.map((e) => [e.n, e.payload.text]), [[2, 'taka gese \ufffd'], [3, 'three']]);
+  assert.deepEqual(processed, ['run-1']);
+  assert.deepEqual(lines.map((line) => JSON.parse(line).n), [1]);
+});
+
+test('only RUN_NOT_FOUND ends a run; after another failure its saved events are still tried', async () => {
+  const runs = [makeRun('run-1', 'R-1', 'RUNNING'), makeRun('run-2', 'R-2', 'JOINING')];
+  const processed: string[] = [];
+  const city = {
+    inbox: async (runId: string) => {
+      if (runId === 'R-1') throw new CityError(404, 'PATH_NOT_FOUND', 'The API has no such path.');
+      return [];
+    },
+    getRun: async () => { throw new CityError(404, 'HTTP_404', 'Not Found'); },
+  } as unknown as CityClient;
+  const recovery = createRecovery({
+    db: new FakeDb(runs) as unknown as Db,
+    city,
+    processor: { enqueue: async (runId: string) => { processed.push(runId); } } as unknown as Processor,
+    cityUrl: 'http://city.test',
+    log: createLogger(() => {}),
+  });
+
+  await recovery.recover();
+
+  assert.deepEqual(runs.map((run) => run.status), ['RUNNING', 'JOINING']);
+  assert.deepEqual(processed, ['run-1', 'run-2']);
 });

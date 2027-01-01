@@ -16,9 +16,27 @@ function fakeClock() {
   };
 }
 
+test('by default no second sees more than the 10 requests that the city allows', async () => {
+  const clock = fakeClock();
+  const limiter = new RateLimiter({ now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  const sentAt: number[] = [];
+  for (let i = 0; i < 40; i++) void limiter.acquire().then(() => sentAt.push(clock.now()));
+  await flush();
+  while (sentAt.length < 40) {
+    const timer = clock.timer()!;
+    clock.advance(timer.ms);
+    timer.fn();
+    await flush();
+  }
+  const busiest = Math.max(...sentAt.map((start) => (
+    sentAt.filter((at) => at >= start && at <= start + 1000).length
+  )));
+  assert.equal(busiest, 10);
+});
+
 test('allows a burst of 8 and refills at 8 per second', async () => {
   const clock = fakeClock();
-  const limiter = new RateLimiter({ rate: 8, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  const limiter = new RateLimiter({ rate: 8, burst: 8, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
   for (let i = 0; i < 8; i++) await limiter.acquire();
   let ninth = false;
   const pending = limiter.acquire().then(() => { ninth = true; });
@@ -33,7 +51,7 @@ test('allows a burst of 8 and refills at 8 per second', async () => {
 
 test('serves waiting requests by priority then FIFO', async () => {
   const clock = fakeClock();
-  const limiter = new RateLimiter({ rate: 8, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  const limiter = new RateLimiter({ rate: 8, burst: 8, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
   for (let i = 0; i < 8; i++) await limiter.acquire();
 
   const order: string[] = [];
@@ -51,7 +69,7 @@ test('serves waiting requests by priority then FIFO', async () => {
 
 test('each run has its own bucket plus one for calls outside runs', async () => {
   const clock = fakeClock();
-  const limits = new RateLimits({ rate: 8, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  const limits = new RateLimits({ rate: 8, burst: 8, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
   for (let i = 0; i < 8; i++) await limits.acquire('R-1');
 
   let ninth = false;

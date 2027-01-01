@@ -1,3 +1,5 @@
+// For toWellFormed: the project's library setting stops at ES2023.
+/// <reference lib="es2024.string" />
 import type { CityEvent } from '../../shared/types';
 import type { Queryable } from '../db';
 
@@ -12,6 +14,18 @@ export type EventRow = {
   last_error: string | null;
   received_at: Date | string;
 };
+
+function storable(value: unknown): unknown {
+  if (typeof value === 'string') return value.replaceAll('\u0000', '').toWellFormed();
+  if (Array.isArray(value)) return value.map((item) => storable(item));
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [storable(key), storable(item)]));
+}
+
+/** jsonb holds neither a NUL nor half a surrogate pair, so an event with one could never be saved. */
+export function cleanEvent(event: CityEvent): CityEvent {
+  return storable(event) as CityEvent;
+}
 
 /** Returns true when the event was new; a repeat of (run, n) is ignored. */
 export async function saveEvent(q: Queryable, runUuid: string, event: CityEvent): Promise<boolean> {

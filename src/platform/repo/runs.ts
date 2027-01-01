@@ -1,6 +1,6 @@
 import type { CityEvent } from '../../shared/types';
 import type { Db, Queryable } from '../db';
-import { saveEvent } from './events';
+import { cleanEvent, saveEvent } from './events';
 
 export type RunStatus = 'JOINING' | 'RUNNING' | 'ENDED';
 
@@ -30,11 +30,14 @@ export interface RunIdentityInput {
 /**
  * The city reuses run ids such as R-1. A BANK_JOINED belongs to a new run when it arrives after
  * the old run ended, brings another token for a bank, or reuses a number for another event.
+ * With the token that we already hold it was only sent again, even if the run has ended since.
  */
 export function decideRunIdentity(input: RunIdentityInput): RunIdentity {
   if (!input.existing) return 'CREATE_NEW';
   if (input.kind !== 'BANK_JOINED') return 'USE_EXISTING';
-  if (input.existing.status === 'ENDED' || input.numberTaken) return 'CREATE_NEW';
+  if (input.numberTaken) return 'CREATE_NEW';
+  if (input.token != null && input.storedToken === input.token) return 'USE_EXISTING';
+  if (input.existing.status === 'ENDED') return 'CREATE_NEW';
   if (
     input.bank &&
     input.token != null &&
@@ -88,7 +91,8 @@ async function saveToLatestRun(db: Db, cityUrl: string, event: CityEvent): Promi
  * Saves one event. Only a BANK_JOINED can start a new run, so only it waits for the lock;
  * everything else is a single statement, and a burst of messages is saved side by side.
  */
-export async function persistEvent(db: Db, cityUrl: string, event: CityEvent): Promise<PersistResult> {
+export async function persistEvent(db: Db, cityUrl: string, received: CityEvent): Promise<PersistResult> {
+  const event = cleanEvent(received);
   if (event.kind !== 'BANK_JOINED') {
     const saved = await saveToLatestRun(db, cityUrl, event);
     if (saved) return saved;
@@ -98,6 +102,7 @@ export async function persistEvent(db: Db, cityUrl: string, event: CityEvent): P
 
 async function persistUnderLock(db: Db, cityUrl: string, event: CityEvent): Promise<PersistResult> {
   const client = await db.connect();
+  let broken = false;
   try {
     await client.query('begin');
     // Serialises run creation for the same (city_url, run_id) across processes.
@@ -167,10 +172,12 @@ async function persistUnderLock(db: Db, cityUrl: string, event: CityEvent): Prom
       await client.query('rollback');
     } catch {
       // The connection may already be gone; the original error matters.
+      broken = true;
     }
     throw error;
   } finally {
-    client.release();
+    // Without a rollback the transaction may still be open, and the next user's writes would be lost in it.
+    client.release(broken);
   }
 }
 

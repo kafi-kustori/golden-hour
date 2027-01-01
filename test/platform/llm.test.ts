@@ -124,6 +124,26 @@ test('falls back after an HTTP failure', async () => {
   assert.deepEqual(models, ['gpt-6-luna', 'gpt-5.6-luna']);
 });
 
+test('an answer without text is a failed call, but its tokens are still paid for', async () => {
+  const rows: unknown[][] = [];
+  const usage = { prompt_tokens: 1_000, completion_tokens: 400 };
+  const fetch: FetchLike = async (_url, init = {}) => {
+    if (JSON.parse(String(init.body)).model === 'gpt-5.6-luna') return completion('{"ok":true}');
+    return new Response(JSON.stringify({ choices: [{ message: { content: null } }], usage }), { status: 200 });
+  };
+  const llm = createLlm({ config, db: fakeDb(rows), fetch });
+  const result = await llm.forCase(null, 1).json({
+    purpose: 'test',
+    system: 'sys',
+    user: 'question',
+    parse: (value) => value as { ok: boolean },
+  });
+  assert.equal(result.ok, true);
+  const [, , model, inputTokens, outputTokens, cost, , ok] = rows[0];
+  assert.deepEqual([model, inputTokens, outputTokens, ok], ['gpt-6-luna', 1_000, 400, false]);
+  assert.equal(cost, costUsd('gpt-6-luna', 1_000, 400));
+});
+
 test('a failure to save a cost row does not fail the call', async () => {
   const lines: string[] = [];
   const llm = createLlm({

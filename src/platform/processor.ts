@@ -24,7 +24,6 @@ export interface ProcessorOptions {
   handlers?: ProcessorHandlers;
   log?: Logger;
   retryBaseMs?: number;
-  maxAttempts?: number;
   now?: () => number;
 }
 
@@ -34,8 +33,11 @@ export interface Processor {
   stop(): void;
 }
 
-const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_RETRY_BASE_MS = 1_000;
+/** Less than two city minutes at evaluation speed, so a repaired fault still helps the case. */
+const RETRY_CAP_MS = 15_000;
+/** Retries a whole pass instead of one event; the city numbers its events from 0. */
+const WHOLE_PASS = -1;
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -45,7 +47,6 @@ export function createProcessor(options: ProcessorOptions): Processor {
   const { db, city } = options;
   const handlers = options.handlers ?? {};
   const logger = options.log ?? defaultLog;
-  const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const retryBaseMs = options.retryBaseMs ?? DEFAULT_RETRY_BASE_MS;
   const now = options.now ?? (() => Date.now());
 
@@ -67,8 +68,7 @@ export function createProcessor(options: ProcessorOptions): Processor {
     if (due && due.size === 0) retryAt.delete(runUuid);
   }
 
-  function scheduleRetry(runUuid: string, n: number, attempts: number): void {
-    const delay = retryBaseMs * 2 ** (attempts - 1);
+  function scheduleRetry(runUuid: string, n: number, delay: number): void {
     let due = retryAt.get(runUuid);
     if (!due) {
       due = new Map();
@@ -84,10 +84,11 @@ export function createProcessor(options: ProcessorOptions): Processor {
     const previous = timers.get(n);
     if (previous) clearTimeout(previous);
     const timer = setTimeout(() => {
-      timers?.delete(n);
-      if (timers && timers.size === 0) retryTimers.delete(runUuid);
+      clearRetryTimer(runUuid, n);
       void enqueue(runUuid);
     }, delay);
+    // Retries go on for as long as the run does, so on their own they must not keep the process alive.
+    timer.unref();
     timers.set(n, timer);
   }
 
@@ -163,7 +164,9 @@ export function createProcessor(options: ProcessorOptions): Processor {
         attempts,
         error: message,
       });
-      if (attempts < maxAttempts) scheduleRetry(run.id, row.n, attempts);
+      if (run.status !== 'ENDED') {
+        scheduleRetry(run.id, row.n, Math.min(RETRY_CAP_MS, retryBaseMs * 2 ** (attempts - 1)));
+      }
     }
   }
 
@@ -173,7 +176,6 @@ export function createProcessor(options: ProcessorOptions): Processor {
     const events = await unprocessedEvents(db, runUuid);
     const passNow = now();
     for (const row of events) {
-      if (row.attempts >= maxAttempts) continue;
       const due = retryAt.get(runUuid)?.get(row.n);
       if (due !== undefined && due > passNow) continue;
       await processEvent(run, row);
@@ -192,6 +194,8 @@ export function createProcessor(options: ProcessorOptions): Processor {
       })
       .catch((error) => {
         logger.error('run processing failed', { run: runUuid, error });
+        // The events could not even be read, so none of them got a retry of its own.
+        scheduleRetry(runUuid, WHOLE_PASS, RETRY_CAP_MS);
       });
     waitingPass.set(runUuid, next);
     locks.set(runUuid, next);
