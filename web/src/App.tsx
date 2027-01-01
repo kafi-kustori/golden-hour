@@ -7,6 +7,7 @@ import { CasesPage } from './CasesPage.tsx';
 import { DocumentsPage } from './DocumentsPage.tsx';
 import { banksToMap } from './format.ts';
 import { FreezesPage } from './FreezesPage.tsx';
+import { LivePage } from './LivePage.tsx';
 import { NoticesPage } from './NoticesPage.tsx';
 import { Redirect, navigate, useHashPath } from './router.tsx';
 import { Shell } from './Shell.tsx';
@@ -128,6 +129,7 @@ function Routes({ user, path, banks }: { user: User; path: string; banks: Record
   }
 
   if (path === '/admin') return <OverviewPage />;
+  if (path === '/admin/live') return <LivePage />;
   if (path === '/admin/officers') return <OfficersPage />;
   if (path === '/admin/failures') return <FailuresPage />;
   if (path === '/admin/llm') return <LlmCostPage />;

@@ -15,7 +15,7 @@ export function FreezesPage({ banks }: { banks: Record<string, string> }) {
       <div className="page-head">
         <div>
           <h1>Freezes</h1>
-          <p className="page-sub">Every freeze recorded for the selected run.</p>
+          <p className="page-sub">The freezes you may see for the selected run.</p>
         </div>
         <button type="button" className="btn" onClick={reload}>
           Refresh
@@ -39,7 +39,7 @@ export function FreezesPage({ banks }: { banks: Record<string, string> }) {
       {loading && !freezes && <Loading label="Loading freezes…" />}
       {error && !freezes && <ErrorNote message={error} onRetry={reload} />}
       {error && freezes && <RefreshError message={error} />}
-      {freezes && freezes.length === 0 && <Empty>No freezes recorded for this run.</Empty>}
+      {freezes && freezes.length === 0 && <Empty>No freezes to show for this run.</Empty>}
       {freezes && freezes.length > 0 && <FreezesTable freezes={freezes} banks={banks} />}
     </div>
   );

@@ -1,7 +1,7 @@
 export interface RateLimitOptions {
   /** Requests per second; default 8. */
   rate?: number;
-  /** Bucket capacity; defaults to `rate`. */
+  /** Bucket capacity; default 2. One second can take a full bucket plus the rate: the city allows 10. */
   burst?: number;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -29,7 +29,7 @@ export class RateLimiter {
 
   constructor(options: RateLimitOptions = {}) {
     this.rate = options.rate ?? 8;
-    this.capacity = options.burst ?? this.rate;
+    this.capacity = options.burst ?? 2;
     this.tokens = this.capacity;
     this.now = options.now ?? (() => Date.now());
     this.setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));

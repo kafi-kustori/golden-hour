@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import type { CityClient } from '../../src/platform/city';
 import type { Db } from '../../src/platform/db';
@@ -7,6 +7,7 @@ import { createProcessor } from '../../src/platform/processor';
 import type { CityEvent } from '../../src/shared/types';
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 interface FakeEvent {
   run: string;
@@ -40,6 +41,7 @@ class FakeDb {
   events: FakeEvent[];
   banks = new Map<string, boolean>();
   caseMessages: unknown[][] = [];
+  down = false;
 
   constructor(runs: FakeRun[], events: FakeEvent[]) {
     this.runs = runs;
@@ -50,6 +52,7 @@ class FakeDb {
     const text = normalize(sql);
     const ok = (rows: unknown[] = [], rowCount = rows.length) => ({ rows, rowCount });
 
+    if (this.down) throw new Error('database is down');
     if (text === 'select * from runs where id = $1') {
       const run = this.runs.find((r) => r.id === params[0]);
       return ok(run ? [run] : []);
@@ -57,6 +60,7 @@ class FakeDb {
     if (text.startsWith('select run, n, kind, at, payload') && text.includes('processed_at is null')) {
       const rows = this.events
         .filter((e) => e.run === params[0] && e.processed_at === null)
+        .map((e) => ({ ...e }))
         .sort((a, b) => a.n - b.n);
       return ok(rows);
     }
@@ -227,4 +231,79 @@ test('a failing event keeps its error, retries with backoff and does not block l
   assert.equal(events[0].last_error, null);
   assert.deepEqual(seen, [1, 2, 1]);
   processor.stop();
+});
+
+/** One event whose handler fails until `works` is set. Only timers are faked: a retry must not need the clock. */
+function failingEvent(t: TestContext, attempts = 0) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const run = makeRun({ status: 'RUNNING' });
+  const event = makeEvent('run-1', 1, 'ACTION_RESULT', { action_id: 'A-1' });
+  event.attempts = attempts;
+  const db = new FakeDb([run], [event]);
+  const state = { tries: 0, works: false };
+  const processor = createProcessor({
+    db: db as unknown as Db,
+    city: {} as unknown as CityClient,
+    log: createLogger(() => {}),
+    handlers: {
+      onEvent: () => {
+        state.tries += 1;
+        if (!state.works) throw new Error('still failing');
+      },
+    },
+  });
+  const wait = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await flush();
+  };
+  return { run, event, db, state, processor, wait };
+}
+
+test('an event is retried for as long as its run lasts, at most 15 s apart', async (t) => {
+  const { event, state, processor, wait } = failingEvent(t);
+  await processor.enqueue('run-1');
+  for (const pause of [1_000, 2_000, 4_000, 8_000, 15_000, 15_000, 15_000]) {
+    const before = state.tries;
+    await wait(pause - 1);
+    assert.equal(state.tries, before);
+    await wait(1);
+    assert.equal(state.tries, before + 1);
+  }
+  state.works = true;
+  await wait(15_000);
+  assert.notEqual(event.processed_at, null);
+  const tries = state.tries;
+  await wait(60_000);
+  assert.equal(state.tries, tries);
+});
+
+test('a restart tries an unprocessed event again, however often it failed before', async (t) => {
+  const { event, state, processor, wait } = failingEvent(t, 5_000);
+  await processor.enqueue('run-1');
+  assert.equal(state.tries, 1);
+  state.works = true;
+  await wait(15_000);
+  assert.notEqual(event.processed_at, null);
+});
+
+test('the retries stop once the run has ended', async (t) => {
+  const { run, state, processor, wait } = failingEvent(t);
+  await processor.enqueue('run-1');
+  run.status = 'ENDED';
+  await wait(15_000);
+  const tries = state.tries;
+  await wait(60_000);
+  assert.equal(state.tries, tries);
+});
+
+test('a database that is away during a retry does not end the retries', async (t) => {
+  const { event, db, state, processor, wait } = failingEvent(t);
+  await processor.enqueue('run-1');
+  state.works = true;
+  db.down = true;
+  await wait(1_000);
+  await wait(15_000);
+  db.down = false;
+  await wait(15_000);
+  assert.notEqual(event.processed_at, null);
 });

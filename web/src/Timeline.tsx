@@ -1,5 +1,6 @@
 import { bankLabel, formatTime } from './format.ts';
-import type { VisibleStep } from './types.ts';
+import { StepCorrection } from './StepCorrection.tsx';
+import type { Correction, VisibleStep } from './types.ts';
 import { Badge, Empty, resultTone } from './ui.tsx';
 
 function chipText(value: unknown): string {
@@ -12,7 +13,15 @@ function chipText(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function StepItem({ step, banks }: { step: VisibleStep; banks: Record<string, string> }) {
+interface StepListProps {
+  steps: VisibleStep[];
+  banks: Record<string, string>;
+  caseId: string;
+  corrections: Correction[];
+  onCorrected: () => Promise<void>;
+}
+
+function StepItem({ step, banks, ...correcting }: StepListProps & { step: VisibleStep }) {
   const documents = step.documents ?? [];
   const evidence = step.evidence ?? [];
   const data = step.data ?? {};
@@ -56,16 +65,18 @@ function StepItem({ step, banks }: { step: VisibleStep; banks: Record<string, st
           <pre>{JSON.stringify(data, null, 2)}</pre>
         </details>
       )}
+      {step.kind === 'ASSESS' && <StepCorrection step={step} {...correcting} />}
     </li>
   );
 }
 
-export function StepList({ steps, banks }: { steps: VisibleStep[]; banks: Record<string, string> }) {
+export function StepList(props: StepListProps) {
+  const { steps } = props;
   if (steps.length === 0) return <Empty>No steps have been recorded yet.</Empty>;
   return (
     <ol className="timeline">
       {steps.map((step) => (
-        <StepItem key={step.id} step={step} banks={banks} />
+        <StepItem key={step.id} step={step} {...props} />
       ))}
     </ol>
   );

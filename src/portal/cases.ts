@@ -95,6 +95,17 @@ type LinkRow = {
   opened_at: Date;
 };
 
+type CorrectionRow = {
+  id: string;
+  bank: string;
+  account_id: string;
+  decided: string;
+  should_be: string;
+  reason: string;
+  created_by_name: string | null;
+  created_at: Date | string;
+};
+
 function mapHeader(row: CaseRow): CaseHeader {
   return {
     id: row.id,
@@ -167,7 +178,20 @@ function mapFreeze(row: FreezeRow): FreezeRecord {
   };
 }
 
-async function loadCaseBanks(db: pg.Pool, caseIds: string[]): Promise<Map<string, CaseBankRow[]>> {
+export function mapCorrection(row: CorrectionRow) {
+  return {
+    id: row.id,
+    bank: row.bank,
+    accountId: row.account_id,
+    decided: row.decided,
+    shouldBe: row.should_be,
+    reason: row.reason,
+    createdByName: row.created_by_name,
+    createdAt: isoDate(row.created_at),
+  };
+}
+
+export async function loadCaseBanks(db: pg.Pool, caseIds: string[]): Promise<Map<string, CaseBankRow[]>> {
   const byCase = new Map<string, CaseBankRow[]>();
   if (caseIds.length === 0) return byCase;
   const { rows } = await db.query<{ case_id: string; bank: string; role: string }>(
@@ -238,10 +262,12 @@ export async function registerCases(portal: FastifyInstance, db: pg.Pool): Promi
        from cases c
        where ($1::uuid is null or c.run = $1)
          and ($2::text is null or c.status = $2)
-         and ($3::text is null or c.customer_name ilike $3 escape '\\'
-              or c.customer_id ilike $3 escape '\\'
-              or coalesce(c.city_case_id, '') ilike $3 escape '\\'
-              or coalesce(c.summary, '') ilike $3 escape '\\')
+         and ($3::text is null or coalesce(c.city_case_id, '') ilike $3 escape '\\'
+              or (($4::boolean or exists (select 1 from case_banks cb
+                                          where cb.case_id = c.id and cb.bank = $5 and cb.role = 'HOME'))
+                  and (c.customer_name ilike $3 escape '\\'
+                       or c.customer_id ilike $3 escape '\\'
+                       or coalesce(c.summary, '') ilike $3 escape '\\')))
          and ($4::boolean or exists (select 1 from case_banks cb where cb.case_id = c.id and cb.bank = $5))
        order by c.urgent desc,
                 (case when jsonb_typeof(c.unsure) = 'array' then jsonb_array_length(c.unsure) else 0 end > 0) desc,
@@ -272,7 +298,9 @@ export async function registerCases(portal: FastifyInstance, db: pg.Pool): Promi
     const role = roleInCase(caseBanks, viewer);
     if (!role) return reply.code(404).send({ error: 'Case not found.' });
 
-    const [stepsResult, transfersResult, freezesResult, linksResult, llmResult, names] = await Promise.all([
+    const [
+      stepsResult, transfersResult, freezesResult, linksResult, llmResult, correctionsResult, names,
+    ] = await Promise.all([
       db.query<StepRow>(
         `select id, at, city_at, kind, title, detail, result, bank, documents, evidence, data
          from steps where case_id = $1 order by id asc`,
@@ -300,11 +328,23 @@ export async function registerCases(portal: FastifyInstance, db: pg.Pool): Promi
          from llm_calls where case_id = $1`,
         [id],
       ),
+      db.query<CorrectionRow>(
+        `select c.id, c.bank, c.account_id, c.decided, c.should_be, c.reason, u.name as created_by_name, c.created_at
+         from corrections c
+         left join users u on u.id = c.created_by
+         where c.case_id = $1 and ($2::boolean or c.bank = $3)
+         order by c.created_at desc`,
+        [id, user.role === 'ADMIN', user.bank],
+      ),
       loadBankNames(db),
     ]);
 
     const transferRecords = transfersResult.rows.map(mapTransfer);
     const freezeRecords = freezesResult.rows.map(mapFreeze);
+
+    // Two masked ids can look the same, so each account of the case also gets a number.
+    const accounts = [...new Set(transferRecords.flatMap((transfer) => [transfer.fromAccount, transfer.toAccount]))];
+    const nodeOf = (account: string | null) => (account === null ? null : accounts.indexOf(account) + 1);
 
     // Linked cases: only those this viewer may open; the rest are a count.
     const seenLinks = new Set<string>();
@@ -332,13 +372,18 @@ export async function registerCases(portal: FastifyInstance, db: pg.Pool): Promi
     for (const candidate of linkCandidates) candidate.caseBanks = linkedBanks.get(candidate.id) ?? [];
     const links = redactLinkedCases(linkCandidates, viewer);
 
-    const header = redactCaseHeader(mapHeader(row), viewer, role);
+    const caseHeader = mapHeader(row);
+    const header = redactCaseHeader(caseHeader, viewer, role);
     const body = {
       ...header,
       role,
       visibility: visibilityNote(viewer, role, header.homeBank),
-      steps: stepsResult.rows.map((step) => redactStep(mapStep(step), viewer, role, names)),
-      transfers: transferRecords.map((transfer) => redactTransfer(transfer, viewer)),
+      steps: stepsResult.rows.map((step) => redactStep(mapStep(step), viewer, role, names, caseHeader)),
+      transfers: transferRecords.map((transfer) => ({
+        ...redactTransfer(transfer, viewer),
+        fromNode: nodeOf(transfer.fromAccount),
+        toNode: nodeOf(transfer.toAccount),
+      })),
       freezes: freezeRecords.map((freeze) => redactFreeze(freeze, viewer)),
       linkedCases: links.visible,
       linkedHiddenCount: links.hiddenCount,
@@ -346,6 +391,7 @@ export async function registerCases(portal: FastifyInstance, db: pg.Pool): Promi
         costUsd: Number(llmResult.rows[0]?.cost ?? 0),
         calls: Number(llmResult.rows[0]?.calls ?? 0),
       },
+      corrections: correctionsResult.rows.map(mapCorrection),
     };
     return reply.send(redactPhones(body));
   });
@@ -360,8 +406,10 @@ export async function registerCases(portal: FastifyInstance, db: pg.Pool): Promi
       `select freeze_id, case_id, account_id, bank, amount, kind, status, basis, evidence, expires_at, updated_at
        from freezes
        where ($1::uuid is null or run = $1)
+         and ($2::boolean or bank = $3
+              or exists (select 1 from case_banks cb where cb.case_id = freezes.case_id and cb.bank = $3))
        order by updated_at desc, freeze_id asc`,
-      [run],
+      [run, user.role === 'ADMIN', user.bank],
     );
     const freezes: VisibleFreeze[] = rows.map(mapFreeze).map((freeze) => redactFreeze(freeze, viewer));
     return reply.send(redactPhones(freezes));

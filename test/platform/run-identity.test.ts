@@ -27,11 +27,18 @@ test('a BANK_JOINED with a different token for that bank starts a new run', () =
   );
 });
 
-test('a BANK_JOINED after the run ended starts a new run even with the same token', () => {
+test('a BANK_JOINED sent again after the run ended still belongs to that run', () => {
   assert.equal(
     decideRunIdentity({ existing: { status: 'ENDED' }, kind: 'BANK_JOINED', bank: 'BCB', token: 't1', storedToken: 't1' }),
-    'CREATE_NEW',
+    'USE_EXISTING',
   );
+});
+
+test('after a run ended, another token, another bank or a reused number starts a new run', () => {
+  const ended = { existing: { status: 'ENDED' }, kind: 'BANK_JOINED', bank: 'BCB', token: 't1' };
+  assert.equal(decideRunIdentity({ ...ended, storedToken: 't0' }), 'CREATE_NEW');
+  assert.equal(decideRunIdentity({ ...ended, storedToken: null }), 'CREATE_NEW');
+  assert.equal(decideRunIdentity({ ...ended, storedToken: 't1', numberTaken: true }), 'CREATE_NEW');
 });
 
 test('non-join events keep using the existing run', () => {

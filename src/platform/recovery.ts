@@ -3,7 +3,7 @@ import { CityError, type CityClient } from './city';
 import type { Db } from './db';
 import { log as defaultLog, type Logger } from './log';
 import type { Processor } from './processor';
-import { contiguousEventN } from './repo/events';
+import { cleanEvent, contiguousEventN } from './repo/events';
 import { activeRuns, markRunEnded, saveEventForRun, type RunRow } from './repo/runs';
 
 export interface RecoveryDeps {
@@ -26,8 +26,9 @@ export interface Recovery {
 
 const DEFAULT_POLL_MS = 20_000;
 
+/** Any other 404, such as a wrong path or a proxy's own page, says nothing about the run. */
 function isNotFound(error: unknown): boolean {
-  return error instanceof CityError && error.status === 404;
+  return error instanceof CityError && error.code === 'RUN_NOT_FOUND';
 }
 
 export function createRecovery(deps: RecoveryDeps): Recovery {
@@ -49,11 +50,17 @@ export function createRecovery(deps: RecoveryDeps): Recovery {
         logger.warn('run not found at city; marked ended', { run: run.run_id });
         return;
       }
+      // The events that we already hold need not wait until the city answers.
+      await deps.processor.enqueue(run.id);
       throw error;
     }
 
     for (const event of events) {
-      await saveEventForRun(deps.db, run.id, event);
+      try {
+        await saveEventForRun(deps.db, run.id, cleanEvent(event));
+      } catch (error) {
+        logger.error('failed to save event', { run: run.run_id, n: event.n, kind: event.kind, error });
+      }
     }
     await deps.processor.enqueue(run.id);
 

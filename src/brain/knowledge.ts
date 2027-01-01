@@ -7,6 +7,11 @@ const MAX_BODY_CHARS = 3000;
 const TITLE_WEIGHT = 2;
 const TOPIC_MATCH_WEIGHT = 2;
 const WORD_TOKEN_PATTERN = /[\p{L}\p{M}\p{N}]+/gu;
+const SECTION_BREAK = /\n\s*\n|\n(?=#)/;
+// "## Card fees", or a line of its own like "2. Card fees" in text that was read from PDF pages.
+const HEADING_PATTERN = /^\s*(?:#|\p{N}+\. [^.|\n]{1,80}(?:\n|$))/u;
+// "2. Card fees ........ 3": a list of contents names every topic and answers nothing.
+const CONTENTS_LINE = /^.*\.{4,}.*$/gm;
 
 const ENGLISH_STOPWORDS = new Set([
   'a', 'about', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'do', 'does', 'for', 'from',
@@ -93,6 +98,39 @@ function matchedTopics(question: string, tokens: Set<string>): string[] {
 
 function itemMatchesTopic(itemLower: string, itemTokens: Set<string>, words: string[]): boolean {
   return words.some((word) => synonymMatchesText(word, itemLower, itemTokens));
+}
+
+/**
+ * Cuts a long document down to its first section and those that share the most words with the question.
+ * A section counts and is kept together with the heading above it.
+ */
+function keepBestSections(body: string, terms: Set<string>): string {
+  if (body.length <= MAX_BODY_CHARS) {
+    return body;
+  }
+  const parts = body.replace(CONTENTS_LINE, '').split(SECTION_BREAK).filter((part) => part.trim() !== '');
+  let heading = 0;
+  const sections = parts.map((part, index) => {
+    if (HEADING_PATTERN.test(part)) {
+      heading = index;
+    }
+    const lower = `${parts[heading]}\n${part}`.toLowerCase();
+    const tokens = tokenSet(lower);
+    return { needed: [heading, index], score: [...terms].filter((term) => synonymMatchesText(term, lower, tokens)).length };
+  });
+  sections.sort((a, b) => b.score - a.score);
+
+  const joined = (chosen: Set<number>): string => [...chosen].sort((a, b) => a - b).map((index) => parts[index]).join('\n\n');
+  let kept = new Set([0, ...(sections[0]?.needed ?? [])]);
+  for (const { needed } of sections) {
+    const wider = new Set([...kept, ...needed]);
+    if (joined(wider).length <= MAX_BODY_CHARS) {
+      kept = wider;
+    }
+  }
+  const text = joined(kept);
+  // Only the first and the best section can be too long together. The cut never leaves half a price.
+  return text.length <= MAX_BODY_CHARS ? text : text.slice(0, MAX_BODY_CHARS).replace(/\S*$/, '');
 }
 
 interface ScoredItem {
@@ -187,7 +225,7 @@ export function selectKnowledge(question: string, bank: BankId, items: Knowledge
 
   return scored.slice(0, MAX_KNOWLEDGE_ITEMS).map(({ item }) => ({
     ...item,
-    body: item.body.slice(0, MAX_BODY_CHARS),
+    body: keepBestSections(item.body, expandedTerms),
   }));
 }
 
@@ -204,6 +242,8 @@ const ANSWER_SYSTEM = [
   'If the knowledge does not contain the answer, say clearly in the caller language that the information is not available.',
   'If a NOTICE disagrees with an older DOCUMENT, the NOTICE wins; a bank NOTICE is authoritative.',
   'Express dates and durations relative to the supplied current city time now.',
+  'An item marked NOT IN FORCE YET describes the future: say that it does not apply today and from which date it will.',
+  'When somebody asks about an offer, prize or cashback that no item mentions, say that the bank has announced no such thing, and tell them to send no money and share no code for it.',
   'Return JSON: { "reply": string, "used": array of knowledge item ids you used, "unsure": array of strings for doubts }.',
   'Never ask for a PIN, password, or one-time code, and never promise money will be returned.',
 ].join('\n');

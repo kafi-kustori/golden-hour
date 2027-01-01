@@ -10,6 +10,8 @@
     "build": "vite build web",
     "start": "tsx src/main.ts",
     "dev": "tsx --env-file=.env src/main.ts",
+    "library": "tsx --env-file=.env scripts/build-library.ts",
+    "check:logs": "tsx --env-file-if-exists=.env scripts/check-private-logs.ts",
     "test": "tsx --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },

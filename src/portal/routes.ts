@@ -15,6 +15,7 @@ import {
   registerAuth,
 } from './auth.ts';
 import { registerCases } from './cases.ts';
+import { registerCorrections } from './corrections.ts';
 import { registerDocuments } from './documents.ts';
 import { registerNotices } from './notices.ts';
 import { seedPortal } from './seed.ts';
@@ -38,6 +39,8 @@ async function registerWeb(app: FastifyInstance): Promise<void> {
 export async function registerPortal(app: FastifyInstance, db: pg.Pool): Promise<void> {
   await seedPortal(db);
   const limiter = new RateLimiter(10, 60_000);
+  // 100 is ten addresses at their full rate, so no single address can use up the tries of an email.
+  const emailLimiter = new RateLimiter(100, 60_000);
 
   await app.register(async (portal) => {
     if (!portal.hasReplyDecorator('setCookie')) await portal.register(cookie);
@@ -47,9 +50,10 @@ export async function registerPortal(app: FastifyInstance, db: pg.Pool): Promise
       if (!originAllowed(req.method, req.headers.origin, req.headers.host)) {
         return reply.code(403).send({ error: 'Origin not allowed.' });
       }
-      if (!req.url.startsWith('/api/')) return;
+      // The router decodes the address (/%61pi is /api), so only the matched route is trusted here.
+      const route = req.routeOptions.url ?? '';
       req.portalUser = await loadSessionUser(req, db);
-      if (!canAccessApi(req.portalUser, req.method, req.url)) {
+      if (!canAccessApi(req.portalUser, req.method, route)) {
         if (!req.portalUser) return reply.code(401).send({ error: 'Sign in required.' });
         return reply.code(403).send({ error: accessDeniedMessage(req.portalUser) });
       }
@@ -69,9 +73,17 @@ export async function registerPortal(app: FastifyInstance, db: pg.Pool): Promise
       return reply.code(statusCode).send({ error: message });
     });
 
-    await registerAuth(portal, db, limiter);
+    await registerAuth(portal, db, limiter, emailLimiter);
     await registerCases(portal, db);
-    await registerAdmin(portal, db);
+    await registerCorrections(portal, db);
+    await portal.register(async (adminOnly) => {
+      adminOnly.addHook('onRequest', async (req, reply) => {
+        if (req.portalUser?.role !== 'ADMIN' || req.portalUser.status !== 'APPROVED') {
+          return reply.code(403).send({ error: 'Administrators only.' });
+        }
+      });
+      await registerAdmin(adminOnly, db);
+    });
     await registerNotices(portal, db);
     await registerDocuments(portal);
   });

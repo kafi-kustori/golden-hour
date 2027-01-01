@@ -9,6 +9,7 @@ import type {
   Understanding,
 } from '../shared/types';
 import type { ClaimJudgement } from '../shared/brain-api';
+import { paymentsBeforeTonight } from './assess';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -137,7 +138,10 @@ export async function judgeClaim(
     return { credible: false, confidence: 0, signals, unsure };
   }
 
-  let totalPriorPayments = 0;
+  // The other payments of the same theft are no earlier dealing with the receiver.
+  const reportedRefs = new Set(transfers.map((item) => item.ref));
+  const firstReported = Math.min(...transfers.map((item) => parseTime(item.at)));
+  const earlierPayments = new Set<string>();
   let priorUnknown = false;
   let firstPaymentSeen = false;
 
@@ -154,43 +158,54 @@ export async function judgeClaim(
     const receiverTransfers = receiver ? await getTransfers(transfer.to_account) : [];
     const senderTransfers = sender ? await getTransfers(transfer.from_account) : [];
 
-    if (receiver && !receiverSteadyAccount && isSteadyReceiver(receiver, receiverTransfers, now)) {
+    if (
+      receiver
+      && !receiverSteadyAccount
+      && isSteadyReceiver(receiver, paymentsBeforeTonight(receiverTransfers, transfers, now), now)
+    ) {
       receiverSteadyAccount = receiver;
     }
 
-    // How many times had this sender paid this receiver before this transfer?
+    // Which payments had this sender made to this receiver before the first reported one?
     const transferTime = parseTime(transfer.at);
     const priorRefs = new Set<string>();
     let priorKnown = false;
-    if (receiver) {
-      if (receiver.view === 'LIMITED') {
-        const matching = receiverTransfers.find((item) => item.ref === transfer.ref);
-        if (matching?.dealt_before === true) {
-          priorRefs.add(`dealt:${transfer.ref}`);
-          priorUnknown = true;
-        } else if (matching?.dealt_before === false) {
-          priorKnown = true;
-        } else {
-          priorUnknown = true;
-        }
-      } else {
-        priorKnown = true;
-        for (const item of receiverTransfers) {
-          if (item.dir === 'IN' && item.other === transfer.from_account && item.ref !== transfer.ref) {
-            const at = parseTime(item.at);
-            if (Number.isFinite(at) && at < transferTime) {
-              priorRefs.add(item.ref);
-            }
+    if (sender) {
+      for (const item of senderTransfers) {
+        if (item.dir === 'OUT' && item.other === transfer.to_account && !reportedRefs.has(item.ref)) {
+          const at = parseTime(item.at);
+          if (Number.isFinite(at) && at < firstReported) {
+            priorRefs.add(item.ref);
           }
         }
       }
     }
-    if (sender) {
-      for (const item of senderTransfers) {
-        if (item.dir === 'OUT' && item.other === transfer.to_account && item.ref !== transfer.ref) {
-          const at = parseTime(item.at);
-          if (Number.isFinite(at) && at < transferTime) {
-            priorRefs.add(item.ref);
+    if (receiver) {
+      if (receiver.view === 'LIMITED') {
+        const matching = receiverTransfers.find((item) => item.ref === transfer.ref);
+        // After an earlier reported payment, dealt_before only says that the theft had begun.
+        const theftHadBegun = transfers.some((item) => (
+          item.ref !== transfer.ref
+          && item.from_account === transfer.from_account
+          && item.to_account === transfer.to_account
+          && parseTime(item.at) <= transferTime
+        ));
+        if (matching?.dealt_before === false) {
+          priorKnown = true;
+        } else {
+          priorUnknown = true;
+          if (matching?.dealt_before === true && !theftHadBegun && priorRefs.size === 0) {
+            priorRefs.add(`dealt:${transfer.ref}`);
+          }
+        }
+      } else {
+        priorKnown = true;
+        for (const item of receiverTransfers) {
+          if (item.dir === 'IN' && item.other === transfer.from_account && !reportedRefs.has(item.ref)) {
+            const at = parseTime(item.at);
+            if (Number.isFinite(at) && at < firstReported) {
+              priorRefs.add(item.ref);
+            }
           }
         }
       }
@@ -199,10 +214,11 @@ export async function judgeClaim(
       priorUnknown = true;
     }
 
-    if (priorRefs.size > 0) {
-      totalPriorPayments += priorRefs.size;
-    } else if (priorKnown) {
+    if (priorRefs.size === 0 && priorKnown) {
       firstPaymentSeen = true;
+    }
+    for (const ref of priorRefs) {
+      earlierPayments.add(ref);
     }
 
     // Was the amount usual for the sender's account type at the sender's bank?
@@ -258,32 +274,38 @@ export async function judgeClaim(
     });
   }
 
-  if (totalPriorPayments > 0) {
-    const several = totalPriorPayments >= C.SEVERAL_PRIOR_PAYMENTS;
+  // Every first purchase is a first payment and often a large one, so in a quarrel neither hints at theft.
+  const isQuarrel = understanding.intent === 'DISPUTE';
+  if (earlierPayments.size > 0) {
+    const several = earlierPayments.size >= C.SEVERAL_PRIOR_PAYMENTS;
     signals.push({
       name: 'sender paid this receiver before',
       weight: several ? C.WEIGHT_PAID_BEFORE_SEVERAL : C.WEIGHT_PAID_BEFORE_ONCE,
-      note: `Sender had paid this receiver ${totalPriorPayments} time(s) before this transfer${several ? ' (several times)' : ''}.`,
+      note: `Sender had paid this receiver ${earlierPayments.size} time(s) before this transfer${several ? ' (several times)' : ''}.`,
     });
     if (priorUnknown) {
       unsure.push('One account had a LIMITED view, so prior payment count may be incomplete.');
     }
   } else if (firstPaymentSeen) {
-    signals.push({
-      name: 'first payment to this receiver',
-      weight: C.WEIGHT_FIRST_PAYMENT,
-      note: 'No earlier payment from this sender to this receiver was found in the visible records.',
-    });
+    if (!isQuarrel) {
+      signals.push({
+        name: 'first payment to this receiver',
+        weight: C.WEIGHT_FIRST_PAYMENT,
+        note: 'No earlier payment from this sender to this receiver was found in the visible records.',
+      });
+    }
   } else if (priorUnknown) {
     unsure.push('Prior payments between sender and receiver could not be checked completely.');
   }
 
   if (anyUnusual) {
-    signals.push({
-      name: 'unusual amount for the sender',
-      weight: C.WEIGHT_UNUSUAL_AMOUNT,
-      note: unusualNote,
-    });
+    if (!isQuarrel) {
+      signals.push({
+        name: 'unusual amount for the sender',
+        weight: C.WEIGHT_UNUSUAL_AMOUNT,
+        note: unusualNote,
+      });
+    }
   } else if (allUsual && usualKnown) {
     signals.push({
       name: 'amount usual for the sender',
@@ -300,7 +322,7 @@ export async function judgeClaim(
     });
   }
 
-  if (understanding.intent === 'DISPUTE') {
+  if (isQuarrel) {
     signals.push({
       name: 'caller describes a quarrel over a payment',
       weight: C.WEIGHT_STORY_QUARREL,

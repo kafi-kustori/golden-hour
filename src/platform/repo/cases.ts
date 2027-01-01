@@ -1,3 +1,4 @@
+import { withoutPhones } from '../../shared/phones';
 import type { MessageEvent } from '../../shared/types';
 import type { Queryable } from '../db';
 
@@ -104,6 +105,7 @@ const PATCH_COLUMNS: Record<keyof CasePatch, { column: string; json?: boolean }>
 };
 
 export async function createCase(db: Queryable, runUuid: string, input: NewCase = {}): Promise<CaseRow> {
+  input = withoutPhones(input);
   const result = await db.query<CaseRow>(
     `insert into cases
        (run, city_case_id, status, intent, outcome, summary, customer_id, customer_name, home_bank,
@@ -141,6 +143,7 @@ export async function getCase(db: Queryable, id: string): Promise<CaseRow | null
 }
 
 export async function updateCase(db: Queryable, id: string, patch: CasePatch): Promise<CaseRow | null> {
+  patch = withoutPhones(patch);
   const sets: string[] = [];
   const values: unknown[] = [id];
   for (const [key, value] of Object.entries(patch)) {
@@ -164,6 +167,7 @@ export async function saveCaseMessage(
   runUuid: string,
   message: MessageEvent,
 ): Promise<boolean> {
+  message = withoutPhones(message);
   const result = await db.query(
     `insert into case_messages (run, message_id, customer_id, bank, payload, at)
      values ($1, $2, $3, $4, $5::jsonb, $6::timestamptz)

@@ -75,7 +75,7 @@ test('a quarrel about goods is not a credible theft claim', async () => {
 
   assert.equal(result.credible, false);
   assert.equal(result.signals.some((signal) => signal.name.includes('quarrel')), true);
-  assert.equal(result.signals.some((signal) => signal.weight > 0), true);
+  assert.equal(result.signals.some((signal) => signal.weight > 0), false);
 });
 
 test('a fast-moving unusual first payment from an unknown payer is a credible theft claim', async () => {
@@ -156,4 +156,89 @@ test('a first payment of an ordinary amount stays credible, even when the victim
     NOW,
   );
   assert.equal(judgement.credible, true);
+});
+
+/** One thief took the money in two payments, three minutes apart. */
+function takeTwice(lookup: FakeLookup, thief: string, bank: 'BCB' | 'SKY' = 'BCB'): void {
+  for (const [ref, at] of [['TX-1', '23:00'], ['TX-2', '23:03']] as const) {
+    lookup.addTransfer(makeTransfer({
+      ref, at: `2027-01-01T${at}:00+06:00`, amount: 20000, from_account: 'BC-1', to_account: thief, to_bank: bank,
+    }));
+  }
+}
+
+async function judgeBoth(lookup: FakeLookup) {
+  return judgeClaim(
+    lookup,
+    [await loadTransfer(lookup, 'TX-1'), await loadTransfer(lookup, 'TX-2')],
+    understanding({}),
+    null,
+    ordinaryFor(loadPolicies()),
+    NOW,
+  );
+}
+
+test('a theft taken in two payments does not look like paying somebody known', async () => {
+  const lookup = new FakeLookup();
+  lookup.addAccount(makeAccount({ account_id: 'BC-1', bank: 'BCB' }));
+  lookup.addAccount(makeAccount({ account_id: 'BC-9', bank: 'BCB' }));
+  takeTwice(lookup, 'BC-9');
+  const result = await judgeBoth(lookup);
+  assert.equal(result.credible, true);
+  assert.equal(result.signals.some((signal) => signal.name === 'sender paid this receiver before'), false);
+});
+
+test('the second stolen payment to an unconnected bank is not an earlier dealing', async () => {
+  const lookup = new FakeLookup();
+  lookup.addAccount(makeAccount({ account_id: 'SK-9', bank: 'SKY', view: 'LIMITED', balance: undefined }));
+  lookup.addAccount(makeAccount({ account_id: 'BC-1', bank: 'BCB' }));
+  takeTwice(lookup, 'SK-9', 'SKY');
+  lookup.setHistory('SK-9', [
+    { ref: 'TX-1', at: '2027-01-01T23:00:00+06:00', dir: 'IN', amount: 20000, other_bank: 'BCB', dealt_before: false },
+    { ref: 'TX-2', at: '2027-01-01T23:03:00+06:00', dir: 'IN', amount: 20000, other_bank: 'BCB', dealt_before: true },
+  ]);
+  const result = await judgeBoth(lookup);
+  assert.equal(result.credible, true);
+  assert.equal(result.signals.some((signal) => signal.name === 'sender paid this receiver before'), false);
+});
+
+test('one earlier payment counts once, however many payments are reported', async () => {
+  const lookup = new FakeLookup();
+  lookup.addAccount(makeAccount({ account_id: 'BC-1', bank: 'BCB' }));
+  lookup.addAccount(makeAccount({ account_id: 'BC-9', bank: 'BCB' }));
+  lookup.addTransfer(makeTransfer({
+    ref: 'TX-0', at: '2026-12-01T10:00:00+06:00', amount: 500, from_account: 'BC-1', to_account: 'BC-9',
+  }));
+  takeTwice(lookup, 'BC-9');
+  const result = await judgeBoth(lookup);
+  const before = result.signals.find((signal) => signal.name === 'sender paid this receiver before');
+  assert.match(before?.note ?? '', / 1 time/);
+});
+
+test('an old idle shop account does not become an established shop through the stolen payments', async () => {
+  const lookup = new FakeLookup();
+  lookup.addAccount(makeAccount({ account_id: 'BC-1', bank: 'BCB' }));
+  lookup.addAccount(makeAccount({ account_id: 'BC-9', bank: 'BCB', type: 'BUSINESS', opened: '2022-01-01' }));
+  takeTwice(lookup, 'BC-9');
+  const result = await judgeBoth(lookup);
+  assert.equal(result.credible, true);
+  assert.equal(result.signals.some((signal) => signal.name.includes('established')), false);
+});
+
+test('a quarrel over a large first purchase is not accepted as theft', async () => {
+  const lookup = new FakeLookup();
+  lookup.addAccount(makeAccount({ account_id: 'BC-1', bank: 'BCB', type: 'SALARY' }));
+  lookup.addAccount(makeAccount({ account_id: 'BC-2', bank: 'BCB' }));
+  lookup.addTransfer(makeTransfer({
+    ref: 'TX-1', at: '2027-01-01T20:00:00+06:00', amount: 60000, from_account: 'BC-1', to_account: 'BC-2',
+  }));
+  const result = await judgeClaim(
+    lookup,
+    [await loadTransfer(lookup, 'TX-1')],
+    understanding({ intent: 'DISPUTE', story: 'The caller bought a phone and is unhappy with its condition.' }),
+    null,
+    ordinaryFor(loadPolicies()),
+    NOW,
+  );
+  assert.equal(result.credible, false);
 });
