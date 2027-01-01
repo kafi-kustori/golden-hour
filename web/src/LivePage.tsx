@@ -1,9 +1,9 @@
 import { api } from './api.ts';
-import { formatNumber, formatTime, formatTk, formatUsd } from './format.ts';
+import { bankLabel, formatNumber, formatTime, formatTk, formatUsd } from './format.ts';
 import { Link } from './router.tsx';
 import type { Live, LiveRun, LiveStep } from './types.ts';
 import { usePolled } from './usePolled.ts';
-import { Badge, Empty, ErrorNote, Loading, RefreshError, resultTone, type Tone } from './ui.tsx';
+import { Badge, Empty, ErrorNote, Loading, RefreshError, resultTone } from './ui.tsx';
 
 /** A waiting event older than this means the service is not keeping up with the run. */
 const BEHIND_WAITING_SECONDS = 15;
@@ -18,29 +18,38 @@ function loadLive(): Promise<Live> {
   return pending;
 }
 
-function runState(run: LiveRun): { label: string; tone: Tone } {
-  if (run.status === 'ENDED') return { label: 'Ended', tone: 'muted' };
-  if (
-    run.actionsOverdue > 0 ||
-    (run.oldestWaitingSeconds !== null && run.oldestWaitingSeconds > BEHIND_WAITING_SECONDS)
-  ) {
-    return { label: 'Behind', tone: 'bad' };
-  }
+function runState(run: LiveRun): { label: string; tone: 'ok' | 'bad' | 'neutral' } {
+  if (run.status === 'ENDED') return { label: 'Ended', tone: 'neutral' };
+  const waitsTooLong = run.oldestWaitingSeconds !== null && run.oldestWaitingSeconds > BEHIND_WAITING_SECONDS;
+  if (waitsTooLong || run.actionsOverdue > 0) return { label: 'Behind', tone: 'bad' };
   return { label: 'Keeping up', tone: 'ok' };
 }
 
-function waitText(seconds: number | null): string {
-  return seconds === null ? '—' : `${formatNumber(seconds)} s`;
-}
-
-function durationText(ms: number | null): string {
-  return ms === null ? '—' : `${formatNumber(ms)} ms`;
-}
-
 function clockText(run: LiveRun): string {
-  const parts = [`City time ${formatTime(run.cityTime)}`, `run ends ${formatTime(run.endsAt)}`];
+  const parts = [`City time ${formatTime(run.cityTime)}`, `ends ${formatTime(run.endsAt)}`];
   if (run.secondsPerMinute !== null) parts.push(`${run.secondsPerMinute} s per city minute`);
   return parts.join(' · ');
+}
+
+function countOf(count: number, noun: string): string {
+  return `${formatNumber(count)} ${noun}${count === 1 ? '' : 's'}`;
+}
+
+function llmText(run: LiveRun): string {
+  const calls = `${countOf(run.llmCalls, 'call')}, ${formatNumber(run.llmFailed)} failed`;
+  return run.llmAverageMs === null ? calls : `${calls}, ${formatNumber(run.llmAverageMs)} ms on average`;
+}
+
+function Stat({ label, value, note }: { label: string; value: string; note: string }) {
+  return (
+    <div>
+      <dt>{label}</dt>
+      <dd>
+        {value}
+        <p className="hint">{note}</p>
+      </dd>
+    </div>
+  );
 }
 
 function RunCard({ run }: { run: LiveRun }) {
@@ -49,98 +58,58 @@ function RunCard({ run }: { run: LiveRun }) {
   return (
     <article className="panel" aria-labelledby={headingId}>
       <div className="section-head">
-        <h3 id={headingId}>{run.runId}</h3>
-        <Badge tone={state.tone}>{state.label}</Badge>
+        <h3 id={headingId}>Run {run.runId}</h3>
+        <span className={`outcome-value outcome-${state.tone}`}>{state.label}</span>
       </div>
       <p className="muted small">{clockText(run)}</p>
       <dl className="stats">
-        <div>
-          <dt>Events done</dt>
-          <dd>
-            {formatNumber(run.eventsDone)} of {formatNumber(run.eventsSaved)}
-          </dd>
-        </div>
-        <div>
-          <dt>Waiting</dt>
-          <dd>{formatNumber(run.eventsWaiting)}</dd>
-        </div>
-        <div>
-          <dt>Oldest wait</dt>
-          <dd>{waitText(run.oldestWaitingSeconds)}</dd>
-        </div>
-        <div>
-          <dt>Failing events</dt>
-          <dd>{formatNumber(run.eventsFailing)}</dd>
-        </div>
-        <div>
-          <dt>Cases open</dt>
-          <dd>{formatNumber(run.casesOpen)}</dd>
-        </div>
-        <div>
-          <dt>Cases closed</dt>
-          <dd>{formatNumber(run.casesClosed)}</dd>
-        </div>
-        <div>
-          <dt>Cases replied</dt>
-          <dd>{formatNumber(run.casesReplied)}</dd>
-        </div>
-        <div>
-          <dt>Actions pending</dt>
-          <dd>{formatNumber(run.actionsPending)}</dd>
-        </div>
-        <div>
-          <dt>Actions overdue</dt>
-          <dd>{formatNumber(run.actionsOverdue)}</dd>
-        </div>
-        <div>
-          <dt>Active freezes</dt>
-          <dd>{formatNumber(run.freezesActive)}</dd>
-        </div>
-        <div>
-          <dt>Frozen</dt>
-          <dd>{formatTk(run.frozenAmount)}</dd>
-        </div>
-        <div>
-          <dt>LLM calls</dt>
-          <dd>{formatNumber(run.llmCalls)}</dd>
-        </div>
-        <div>
-          <dt>LLM failed</dt>
-          <dd>{formatNumber(run.llmFailed)}</dd>
-        </div>
-        <div>
-          <dt>LLM cost</dt>
-          <dd>{formatUsd(run.llmCostUsd)}</dd>
-        </div>
-        <div>
-          <dt>LLM average time</dt>
-          <dd>{durationText(run.llmAverageMs)}</dd>
-        </div>
+        <Stat
+          label="Events waiting"
+          value={formatNumber(run.eventsWaiting)}
+          note={run.oldestWaitingSeconds === null ? 'nothing waits' : `oldest ${formatNumber(run.oldestWaitingSeconds)} s`}
+        />
+        <Stat
+          label="Events done"
+          value={`${formatNumber(run.eventsDone)} of ${formatNumber(run.eventsSaved)}`}
+          note={`${formatNumber(run.eventsFailing)} failing`}
+        />
+        <Stat
+          label="Actions pending"
+          value={formatNumber(run.actionsPending)}
+          note={`${formatNumber(run.actionsOverdue)} overdue`}
+        />
+        <Stat
+          label="Cases open"
+          value={formatNumber(run.casesOpen)}
+          note={`${formatNumber(run.casesClosed)} closed, ${formatNumber(run.casesReplied)} replied`}
+        />
+        <Stat label="Frozen" value={formatTk(run.frozenAmount)} note={countOf(run.freezesActive, 'active freeze')} />
+        <Stat label="LLM cost" value={formatUsd(run.llmCostUsd)} note={llmText(run)} />
       </dl>
     </article>
   );
 }
 
-function StepRow({ step }: { step: LiveStep }) {
+function StepRow({ step, banks }: { step: LiveStep; banks: Record<string, string> }) {
   return (
     <li className="step">
       <div className="step-head">
         <time className="step-time" dateTime={step.cityAt ?? step.at}>
           {formatTime(step.cityAt ?? step.at)}
         </time>
+        <Link to={`/cases/${step.caseId}`} className="case-link">
+          {step.cityCaseId ?? step.caseId.slice(0, 8)}
+        </Link>
         <span className="step-kind">{step.kind}</span>
         {step.result && <Badge tone={resultTone(step.result)}>{step.result}</Badge>}
       </div>
       <h3 className="step-title">{step.title}</h3>
-      {step.bank && <p className="step-bank">Records: {step.bank}</p>}
-      <p className="step-bank">
-        Case: <Link to={`/cases/${step.caseId}`}>{step.cityCaseId ?? step.caseId.slice(0, 8)}</Link>
-      </p>
+      {step.bank && <p className="step-bank">Records: {bankLabel(step.bank, banks)}</p>}
     </li>
   );
 }
 
-export function LivePage() {
+export function LivePage({ banks }: { banks: Record<string, string> }) {
   const { data, error, loading, reload } = usePolled(loadLive, [], 3_000);
 
   return (
@@ -181,7 +150,7 @@ export function LivePage() {
             ) : (
               <ol className="timeline">
                 {data.latestSteps.map((step) => (
-                  <StepRow key={step.id} step={step} />
+                  <StepRow key={step.id} step={step} banks={banks} />
                 ))}
               </ol>
             )}

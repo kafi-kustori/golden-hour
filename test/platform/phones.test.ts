@@ -78,6 +78,14 @@ test('leaves the document ids and policy bases in data/ unchanged', () => {
   }
 });
 
+test('an id that starts with 01 is not joined with the date or amount after it', () => {
+  for (const text of ['TX-0143816 2027-01-01 5000', 'TX-0143816 - 5000 taka', 'DW-0172 1500000 taka']) {
+    assert.equal(withoutPhones(text), text);
+  }
+  assert.equal(withoutPhones('DW-0172 01712345678'), 'DW-0172 [phone removed]');
+  assert.equal(withoutPhones('Mob-01712345678'), 'Mob-[phone removed]');
+});
+
 test('does not match a phone glued to a digit on either side', () => {
   assert.equal(withoutPhones('101712345678'), '101712345678');
   assert.equal(withoutPhones('017123456789'), '017123456789');
