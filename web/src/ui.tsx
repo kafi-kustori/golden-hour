@@ -61,7 +61,7 @@ export function resultTone(result: string | null): Tone {
   return 'neutral';
 }
 
-const TERMINAL_FREEZE = new Set(['released', 'rejected', 'failed', 'expired', 'cancelled']);
+const TERMINAL_FREEZE = new Set(['released', 'lapsed', 'rejected', 'failed', 'expired', 'cancelled']);
 
 export function isActiveFreeze(status: string): boolean {
   return !TERMINAL_FREEZE.has(status.toLowerCase());

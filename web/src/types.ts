@@ -83,6 +83,9 @@ export interface Transfer {
   toAccount: string | null;
   fromBank: string | null;
   toBank: string | null;
+  /** Same number = same account of this case, also when the account id is masked. */
+  fromNode: number | null;
+  toNode: number | null;
 }
 
 export interface FreezeFull {

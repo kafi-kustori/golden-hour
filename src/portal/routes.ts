@@ -38,6 +38,8 @@ async function registerWeb(app: FastifyInstance): Promise<void> {
 export async function registerPortal(app: FastifyInstance, db: pg.Pool): Promise<void> {
   await seedPortal(db);
   const limiter = new RateLimiter(10, 60_000);
+  // 100 is ten addresses at their full rate, so no single address can use up the tries of an email.
+  const emailLimiter = new RateLimiter(100, 60_000);
 
   await app.register(async (portal) => {
     if (!portal.hasReplyDecorator('setCookie')) await portal.register(cookie);
@@ -70,7 +72,7 @@ export async function registerPortal(app: FastifyInstance, db: pg.Pool): Promise
       return reply.code(statusCode).send({ error: message });
     });
 
-    await registerAuth(portal, db, limiter);
+    await registerAuth(portal, db, limiter, emailLimiter);
     await registerCases(portal, db);
     await portal.register(async (adminOnly) => {
       adminOnly.addHook('onRequest', async (req, reply) => {

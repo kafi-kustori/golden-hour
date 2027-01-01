@@ -55,6 +55,45 @@ export function visibilityNote(viewer: Viewer, role: ResolvedRole, homeBank: str
   }
 }
 
+// ---------- free text may hold any account id and the caller's name ----------
+
+/** Every account id starts with its bank's prefix (city API, section 1). */
+const BANK_BY_ACCOUNT_PREFIX: Record<string, string> = { BC: 'BCB', DW: 'DOEL', NB: 'NEON', OH: 'OHB', SK: 'SKY' };
+// Callers and the LLM write ids with any kind of dash, and callers also with Bangla digits.
+const DASH = '[\\p{Pd}\\u2212]';
+// No word boundary in front: masking too much is safe, missing an id that is glued to a word is not.
+const ACCOUNT_IN_TEXT = new RegExp(`(${Object.keys(BANK_BY_ACCOUNT_PREFIX).join('|')})${DASH}(\\p{Nd}+)`, 'giu');
+
+export interface Caller {
+  customerId: string | null;
+  customerName: string | null;
+}
+
+/** Matches the caller's customer id and the words of their name; null when there is nothing to match. */
+function callerPattern(caller: Caller): RegExp | null {
+  const name = caller.customerName ?? '';
+  // Shorter words ("Md") say little and match too much, so they count only when the name has no longer one.
+  const parts: string[] = name.match(/[\p{L}\p{M}]{3,}/gu) ?? name.match(/[\p{L}\p{M}]+/gu) ?? [];
+  const id = caller.customerId?.trim();
+  if (id) parts.push(`${id.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&').replaceAll('-', DASH)}(?!\\d)`);
+  if (parts.length === 0) return null;
+  const part = `(?:${parts.join('|')})`;
+  // Only Latin letters end a word here: Bangla joins case endings to the name itself.
+  return new RegExp(`(?<![a-z])${part}(?:\\s+${part})*(?![a-z])`, 'giu');
+}
+
+/** Masks the account ids of other banks for every officer; a HOLDER also never reads who the caller is. */
+function textFilter(viewer: Viewer, role: ResolvedRole, caller: Caller): (text: string) => string {
+  if (role === 'ADMIN') return (text) => text;
+  const callerText = role === 'HOLDER' ? callerPattern(caller) : null;
+  return (text) => {
+    const masked = text.replace(ACCOUNT_IN_TEXT, (account: string, prefix: string, digits: string) =>
+      BANK_BY_ACCOUNT_PREFIX[prefix.toUpperCase()] === viewer.bank ? account : maskAccount(`${prefix}-${digits}`)!,
+    );
+    return callerText ? masked.replace(callerText, 'the caller') : masked;
+  };
+}
+
 export interface CaseHeader {
   id: string;
   run: string;
@@ -79,8 +118,10 @@ export interface CaseHeader {
   closedAt: string | null;
 }
 
-export function redactCaseHeader(header: CaseHeader, _viewer: Viewer, role: ResolvedRole): CaseHeader {
-  if (role !== 'HOLDER') return { ...header };
+export function redactCaseHeader(header: CaseHeader, viewer: Viewer, role: ResolvedRole): CaseHeader {
+  const hide = textFilter(viewer, role, header);
+  const unsure = header.unsure.map(hide);
+  if (role !== 'HOLDER') return { ...header, summary: header.summary && hide(header.summary), unsure };
   const alias = callerAlias(header.homeBank);
   let summary = header.summary;
   if (summary && header.customerName) summary = summary.split(header.customerName).join(alias);
@@ -88,7 +129,8 @@ export function redactCaseHeader(header: CaseHeader, _viewer: Viewer, role: Reso
     ...header,
     customerId: null,
     customerName: alias,
-    summary,
+    summary: summary && hide(summary),
+    unsure,
     messageToCaller: null,
     reportToBank: null,
   };
@@ -144,6 +186,7 @@ export function redactStep(
   viewer: Viewer,
   role: ResolvedRole,
   names: Record<string, string> = DEFAULT_BANK_NAMES,
+  caller: Caller = { customerId: null, customerName: null },
 ): VisibleStep {
   if (role === 'ADMIN') return fullStep(step);
 
@@ -158,6 +201,11 @@ export function redactStep(
       result: step.result,
       bank: step.bank,
     };
+  }
+
+  if (step.bank === null) {
+    const hide = textFilter(viewer, role, caller);
+    step = { ...step, title: hide(step.title), detail: step.detail && hide(step.detail) };
   }
 
   // Steps with no bank data: a HOLDER bank only learns what happened.

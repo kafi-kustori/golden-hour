@@ -248,7 +248,12 @@ function isUniqueViolation(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === '23505';
 }
 
-export async function registerAuth(portal: FastifyInstance, db: pg.Pool, limiter: RateLimiter): Promise<void> {
+export async function registerAuth(
+  portal: FastifyInstance,
+  db: pg.Pool,
+  limiter: RateLimiter,
+  emailLimiter: RateLimiter,
+): Promise<void> {
   portal.post('/api/auth/signup', async (req, reply) => {
     if (!limiter.hit([`signup:ip:${req.ip}`])) return reply.code(429).send({ error: RATE_LIMIT_MESSAGE });
 
@@ -291,8 +296,11 @@ export async function registerAuth(portal: FastifyInstance, db: pg.Pool, limiter
     const raw = req.body as { email?: unknown } | null | undefined;
     const emailKey = raw && typeof raw.email === 'string' ? raw.email.trim().toLowerCase() : null;
     const keys = [`signin:ip:${req.ip}`];
-    if (emailKey) keys.push(`signin:email:${emailKey}`);
-    if (!limiter.hit(keys)) return reply.code(429).send({ error: RATE_LIMIT_MESSAGE });
+    if (emailKey) keys.push(`signin:ip+email:${req.ip}|${emailKey}`);
+    // The email alone gets only the high limit, or anybody could lock a known user out.
+    if (!limiter.hit(keys) || (emailKey && !emailLimiter.hit([`signin:email:${emailKey}`]))) {
+      return reply.code(429).send({ error: RATE_LIMIT_MESSAGE });
+    }
 
     const parsed = signinSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: 'Email and password are required.' });

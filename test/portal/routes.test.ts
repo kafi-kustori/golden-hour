@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import test from 'node:test';
 import Fastify from 'fastify';
 import type pg from 'pg';
@@ -280,6 +281,206 @@ test('an encoded address cannot skip the sign-in and role checks', async () => {
       payload: { status: 'APPROVED' },
     });
     assert.equal(approve.statusCode, 401);
+  } finally {
+    await app.close();
+  }
+});
+
+test('one address cannot lock a known officer out, and many addresses together are still limited', async () => {
+  const password = 'correct horse battery';
+  const row = { ...PENDING_USER, status: 'APPROVED', password_hash: await hashPassword(password) };
+  const { pool } = fakePool([
+    (sql, params) =>
+      sql.includes('where lower(u.email) = $1') && params[0] === row.email ? { rows: [row], rowCount: 1 } : undefined,
+  ]);
+  const app = Fastify();
+  await registerPortal(app, pool);
+  await app.ready();
+  const signIn = async (remoteAddress: string, email: string, attempt: string) =>
+    (await app.inject({ method: 'POST', url: '/api/auth/signin', remoteAddress, payload: { email, password: attempt } })).statusCode;
+  try {
+    for (let i = 0; i < 10; i += 1) assert.equal(await signIn('203.0.113.1', row.email, 'wrong'), 401);
+    assert.equal(await signIn('203.0.113.1', row.email, 'wrong'), 429, 'the guessing address is stopped');
+    assert.equal(await signIn('203.0.113.1', 'other@neon.example', 'wrong'), 429, 'for every email');
+    assert.equal(await signIn('198.51.100.1', row.email, password), 200, 'the officer still gets in');
+
+    const target = 'target@neon.example';
+    for (let i = 0; i < 100; i += 1) assert.equal(await signIn(`192.0.2.${i % 10}`, target, 'wrong'), 401, `attempt ${i + 1}`);
+    assert.equal(await signIn('198.51.100.2', target, 'wrong'), 429, 'the email has its own, higher limit');
+    assert.equal(await signIn('198.51.100.2', 'someone@neon.example', 'wrong'), 401, 'other emails are not affected');
+  } finally {
+    await app.close();
+  }
+});
+
+function signedIn(users: Record<string, Record<string, unknown>>): Handler {
+  return (sql, params) => {
+    const token = Object.keys(users).find((key) => sql.includes('from sessions s') && params[0] === hashToken(key));
+    return token ? { rows: [users[token]], rowCount: 1 } : undefined;
+  };
+}
+
+function officerOf(bank: string) {
+  return { ...PENDING_USER, bank, status: 'APPROVED' };
+}
+
+const ADMIN_USER = { ...PENDING_USER, role: 'ADMIN', bank: null, bank_name: null, status: 'APPROVED' };
+
+/** Runs the portal's own query on an in-memory database, so a test checks who gets which rows. */
+function runSql(db: DatabaseSync, sql: string, params: unknown[]): FakeResult {
+  // SQLite has no casts, and its own like already ignores case.
+  const translated = sql
+    .replace(/::\w+/g, '')
+    .replace(/\bilike\b/g, 'like')
+    .replace(/\bjsonb_(typeof|array_length)\b/g, (_, name) => (name === 'typeof' ? 'json_type' : 'json_array_length'));
+  const values = params.map((value) => (typeof value === 'boolean' ? Number(value) : value)) as SQLInputValue[];
+  const rows = db.prepare(translated).all(Object.fromEntries(values.map((value, index) => [`$${index + 1}`, value])));
+  return { rows: rows as Record<string, unknown>[], rowCount: rows.length };
+}
+
+const CASE_BANKS = [
+  { case_id: 'case-1', bank: 'BCB', role: 'HOME' },
+  { case_id: 'case-1', bank: 'NEON', role: 'HOLDER' },
+  { case_id: 'case-2', bank: 'SKY', role: 'HOME' },
+  { case_id: 'case-2', bank: 'BCB', role: 'HOLDER' },
+];
+
+test('officers get only the freezes and search hits that their bank may know about', async () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    create table case_banks (case_id, bank, role);
+    create table freezes (run, freeze_id, case_id, account_id, bank, amount, kind, status, basis, evidence, expires_at, updated_at);
+    create table cases (id, run, city_case_id, status, intent, outcome, summary, customer_id, customer_name, home_bank,
+      claimed_amount, stolen_amount, frozen_amount default 0, confidence, urgent, unsure default '[]', message_to_caller,
+      report_to_bank, opened_at default '2027-01-01', updated_at default '2027-01-01', closed_at);
+    insert into cases (id, city_case_id, status, summary, customer_id, customer_name, home_bank) values
+      ('case-1', 'K-1', 'OPEN', 'A fake lottery call', 'C-118', 'Rahima Khatun', 'BCB'),
+      ('case-2', 'K-2', 'OPEN', 'A fake lottery prize', 'C-204', 'Rahima Begum', 'SKY');
+    insert into freezes (freeze_id, case_id, account_id, bank, amount, status, updated_at) values
+      ('FZ-1', 'case-1', 'NB-4471', 'NEON', 50000, 'ACTIVE', '2027-01-01'),
+      ('FZ-2', 'case-1', 'DW-0090', 'DOEL', 35000, 'ACTIVE', '2027-01-01'),
+      ('FZ-3', 'case-2', 'OH-1200', 'OHB', 12345, 'ACTIVE', '2027-01-01'),
+      ('FZ-4', null, 'NB-7000', 'NEON', 700, 'ACTIVE', '2027-01-01');
+  `);
+  const insert = db.prepare('insert into case_banks values (?, ?, ?)');
+  for (const row of CASE_BANKS) insert.run(row.case_id, row.bank, row.role);
+
+  const tokens = { neon: newSessionToken(), bcb: newSessionToken(), sky: newSessionToken(), admin: newSessionToken() };
+  const { pool } = fakePool([
+    signedIn({
+      [tokens.neon]: officerOf('NEON'),
+      [tokens.bcb]: officerOf('BCB'),
+      [tokens.sky]: officerOf('SKY'),
+      [tokens.admin]: ADMIN_USER,
+    }),
+    (sql, params) => {
+      if (/from (freezes|cases c)\s/.test(sql)) return runSql(db, sql, params);
+      if (sql.includes('from case_banks where')) return { rows: CASE_BANKS, rowCount: CASE_BANKS.length };
+      return undefined;
+    },
+  ]);
+  const app = Fastify();
+  await registerPortal(app, pool);
+  await app.ready();
+  const get = async (who: keyof typeof tokens, url: string) => {
+    const res = await app.inject({ method: 'GET', url, cookies: { [SESSION_COOKIE]: tokens[who] } });
+    assert.equal(res.statusCode, 200, `${who} ${url}`);
+    return res.json() as Record<string, unknown>[];
+  };
+  try {
+    const amounts = async (who: keyof typeof tokens) => (await get(who, '/api/freezes')).map((freeze) => freeze.amount);
+    assert.deepEqual(await amounts('neon'), [50000, 35000, 700], 'own bank, and other banks on a shared case');
+    assert.deepEqual(await amounts('sky'), [12345]);
+    assert.deepEqual(await amounts('admin'), [50000, 35000, 12345, 700]);
+    assert.deepEqual((await get('neon', '/api/freezes'))[1], { bank: 'DOEL', amount: 35000, status: 'ACTIVE' });
+
+    const found = async (who: keyof typeof tokens, text: string) =>
+      (await get(who, `/api/cases?q=${encodeURIComponent(text)}`)).map((item) => item.cityCaseId);
+    for (const hidden of ['rahima', 'Khatun', 'C-118', 'lottery']) {
+      assert.deepEqual(await found('neon', hidden), [], `NEON holds money on K-1 and must not find it by "${hidden}"`);
+      assert.deepEqual(await found('bcb', hidden), ['K-1'], `BCB is the home bank of K-1 only: "${hidden}"`);
+    }
+    assert.deepEqual(await found('admin', 'rahima'), ['K-1', 'K-2']);
+    assert.deepEqual(await found('neon', 'k-1'), ['K-1'], 'the case id is open to every bank on the case');
+    assert.deepEqual(await found('bcb', 'k-'), ['K-1', 'K-2']);
+    assert.deepEqual(await found('neon', 'K-2'), []);
+  } finally {
+    await app.close();
+    db.close();
+  }
+});
+
+test('a receiving bank learns neither the caller nor full account ids of other banks from a case', async () => {
+  const caseId = '33333333-3333-4333-8333-333333333333';
+  const at = new Date('2027-01-01T17:10:00Z');
+  const caseRow = {
+    id: caseId, run: caseId, city_case_id: 'K-1', status: 'OPEN', intent: 'THEFT_REPORT', outcome: null,
+    summary: 'Rahima lost 85,000 Tk from BC-1029 to NB-4471.', customer_id: 'C-118', customer_name: 'Rahima Khatun',
+    home_bank: 'BCB', claimed_amount: 85000, stolen_amount: 85000, frozen_amount: 0, confidence: '0.9', urgent: true,
+    unsure: ['Khatun (C-118) could not name DW-0390'], message_to_caller: null, report_to_bank: null,
+    opened_at: at, updated_at: at, closed_at: null,
+  };
+  const step = { at, city_at: at, result: 'OK', documents: [], evidence: [], data: {} };
+  const steps = [
+    { ...step, id: '1', kind: 'TRACE', bank: null, title: 'Followed the money of Rahima Khatun', detail: 'BC-1029 to NB-4471 to DW-0390' },
+    { ...step, id: '2', kind: 'DECIDE', bank: null, title: 'Chose DW-0290', detail: 'C-118 never paid DW-0290 before' },
+  ];
+  const transfer = (ref: string, hop: number, from: string, fromBank: string, to: string, toBank: string) => ({
+    ref, hop, at, amount: 50000, stolen_part: 50000, from_account: from, to_account: to, from_bank: fromBank, to_bank: toBank,
+  });
+  const transfers = [
+    transfer('TX-1', 1, 'BC-1029', 'BCB', 'NB-4471', 'NEON'),
+    transfer('TX-2', 2, 'NB-4471', 'NEON', 'DW-0390', 'DOEL'),
+    transfer('TX-3', 3, 'DW-0390', 'DOEL', 'DW-0290', 'DOEL'),
+    transfer('TX-4', 4, 'DW-0290', 'DOEL', 'NB-4471', 'NEON'),
+  ];
+  const tokens = { neon: newSessionToken(), bcb: newSessionToken(), admin: newSessionToken() };
+  const answers: [string, Record<string, unknown>[]][] = [
+    ['from cases c\n', [caseRow]],
+    ['from cases where id', [caseRow]],
+    ['from case_banks where', CASE_BANKS.slice(0, 2).map((row) => ({ ...row, case_id: caseId }))],
+    ['from steps where', steps],
+    ['from case_transfers where', transfers],
+  ];
+  const { pool } = fakePool([
+    signedIn({ [tokens.neon]: officerOf('NEON'), [tokens.bcb]: officerOf('BCB'), [tokens.admin]: ADMIN_USER }),
+    (sql) => {
+      const answer = answers.find(([marker]) => sql.includes(marker));
+      return answer ? { rows: answer[1], rowCount: answer[1].length } : undefined;
+    },
+  ]);
+  const app = Fastify();
+  await registerPortal(app, pool);
+  await app.ready();
+  const read = async (who: keyof typeof tokens, url: string) => {
+    const res = await app.inject({ method: 'GET', url, cookies: { [SESSION_COOKIE]: tokens[who] } });
+    assert.equal(res.statusCode, 200);
+    return res.body;
+  };
+  try {
+    for (const url of ['/api/cases', `/api/cases/${caseId}`]) {
+      const neon = await read('neon', url);
+      for (const secret of ['Rahima', 'Khatun', 'C-118', 'BC-1029', 'DW-0390', 'DW-0290']) {
+        assert.equal(neon.includes(secret), false, `NEON reads ${secret} in ${url}`);
+      }
+      assert.ok(neon.includes('NB-4471'), 'its own account stays readable');
+
+      const bcb = await read('bcb', url);
+      for (const secret of ['NB-4471', 'DW-0390', 'DW-0290']) assert.equal(bcb.includes(secret), false, `BCB reads ${secret} in ${url}`);
+      for (const own of ['Rahima Khatun', 'C-118', 'BC-1029']) assert.ok(bcb.includes(own), `BCB sees its customer: ${own}`);
+
+      const admin = await read('admin', url);
+      for (const text of ['Rahima Khatun', 'C-118', 'BC-1029', 'DW-0390']) assert.ok(admin.includes(text));
+    }
+
+    for (const who of ['neon', 'bcb', 'admin'] as const) {
+      const detail = JSON.parse(await read(who, `/api/cases/${caseId}`)) as { transfers: { fromNode: number; toNode: number }[] };
+      assert.deepEqual(
+        detail.transfers.map((item) => [item.fromNode, item.toNode]),
+        [[1, 2], [2, 3], [3, 4], [4, 2]],
+        'DW-0390 and DW-0290 look the same when masked, but have their own numbers',
+      );
+    }
   } finally {
     await app.close();
   }
