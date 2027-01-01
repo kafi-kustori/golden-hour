@@ -301,3 +301,21 @@ test('readRuleChange inherits unmentioned parts and returns null without a freez
   );
   assert.equal(none, null);
 });
+
+test('a circular can leave the manual as the document to cite', async () => {
+  const previous = requestPolicy('OHB', loadPolicies());
+  const read = (cite: string | null) => brain.readRuleChange(
+    new FakeLlm(() => ({ freeze: { temporary_minutes: 45 }, cite })),
+    'OHB',
+    'OH-C08',
+    '2027-01-01',
+    { body: 'Temporary freezes last 45 minutes.', pages: [] },
+    previous,
+  );
+  const kept = await read(` ${previous.basis.toLowerCase()} `);
+  assert.equal(kept?.basis, previous.basis);
+  assert.equal(kept?.freeze.temporary_minutes, 45);
+  for (const cite of ['OH-C08', 'XX-99', null]) {
+    assert.equal((await read(cite))?.basis, 'OH-C08');
+  }
+});

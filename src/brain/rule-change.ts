@@ -73,6 +73,7 @@ const ruleChangeSchema = z.object({
   confirm: partialConfirmSchema.nullable().optional(),
   release: partialReleaseSchema.optional(),
   ordinary: z.record(z.string(), partialActivityRangeSchema).optional(),
+  cite: z.string().nullish(),
 });
 
 type RawRuleChange = z.infer<typeof ruleChangeSchema>;
@@ -90,6 +91,7 @@ const RULE_CHANGE_SYSTEM = [
   '- confirm: { evidence: [...], police_report_above: integer|null } or null when there is no confirmation step.',
   '- release: { evidence: [...] }.',
   '- ordinary: object keyed by UPPERCASE account type (STUDENT, SALARY, PERSONAL, AGENT, BUSINESS), each { monthly_in, largest_payment }.',
+  '- cite: the document id this text says to cite in requests, otherwise leave it out.',
   'If the document explicitly says there is no limit or no requirement, use null for that field.',
   'If a freeze rule is absent, set has_freeze_rule false.',
 ].join('\n');
@@ -190,9 +192,12 @@ export async function readRuleChange(
     evidence: raw.release?.evidence ?? previous?.release.evidence ?? [],
   };
 
+  // A circular can change a rule while the manual stays the document to cite. Any other id is a mistake.
+  const keepsBasis = previous !== null && raw.cite?.trim().toUpperCase() === previous.basis.toUpperCase();
+
   const candidate = {
     bank,
-    basis: documentId,
+    basis: keepsBasis ? previous.basis : documentId,
     effective,
     freeze,
     confirm,

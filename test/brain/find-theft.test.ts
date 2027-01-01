@@ -163,8 +163,11 @@ test('a caller who names one payment of several gets the others found, without e
   const noAmount = await findTheft(
     emptiedAccount(), message(['BC-1']), understanding({ amount: null, transfer_refs: ['TX-1'] }), { refs: [], amount: null }, NOW,
   );
-  assert.deepEqual(noAmount.transfers.map((transfer) => transfer.ref), ['TX-1', 'TX-2']);
-  assert.match(noAmount.unsure.join(' '), /TX-2 left the same account/);
+  assert.deepEqual(noAmount.transfers.map((transfer) => transfer.ref), ['TX-1']);
+  const others = noAmount.unsure.filter((note) => note.startsWith('Other payments'));
+  assert.equal(others.length, 1);
+  assert.match(others[0], /TX-2 \(22000 Tk\)/);
+  assert.doesNotMatch(others[0], /TX-3|TX-4/);
 
   const fullAmount = await findTheft(
     emptiedAccount(), message(['BC-1']), understanding({ amount: 42000, transfer_refs: ['TX-1'] }), { refs: [], amount: null }, NOW,
@@ -175,4 +178,34 @@ test('a caller who names one payment of several gets the others found, without e
     emptiedAccount(), message(['BC-1']), understanding({ amount: 20000, transfer_refs: ['TX-1'] }), { refs: [], amount: null }, NOW,
   );
   assert.deepEqual(oneAmount.transfers.map((transfer) => transfer.ref), ['TX-1']);
+});
+
+test('without an amount, a payment that repeats the named one belongs to the theft', async () => {
+  const lookup = emptiedAccount();
+  for (const [ref, amount, to] of [['TX-5', 9000, 'BC-9'], ['TX-6', 20000, 'BC-5']] as const) {
+    lookup.addTransfer(makeTransfer({ ref, at: '2027-01-01T23:05:00+06:00', amount, from_account: 'BC-1', to_account: to }));
+  }
+  const result = await findTheft(
+    lookup, message(['BC-1']), understanding({ amount: null, transfer_refs: ['TX-1'] }), { refs: [], amount: null }, NOW,
+  );
+  assert.deepEqual(result.transfers.map((transfer) => transfer.ref), ['TX-1', 'TX-5', 'TX-6']);
+  assert.equal(result.unsure.some((note) => note.startsWith('Other payments') && note.includes('TX-2')), true);
+});
+
+test('transfers that fit equally well are offered as candidates, and only then', async () => {
+  const search = async (amounts: number[], claimed: number) => {
+    const lookup = new FakeLookup();
+    amounts.forEach((amount, index) => lookup.addTransfer(makeTransfer({
+      ref: `TX-${index + 1}`, at: `2027-01-01T2${index}:00:00+06:00`, amount, from_account: 'BC-1', to_account: `BC-${index + 2}`,
+    })));
+    const result = await findTheft(
+      lookup, message(['BC-1']), understanding({ amount: claimed, transfer_refs: ['TX-404'] }), { refs: [], amount: null }, NOW,
+    );
+    return [result.transfers, result.candidates].map((list) => list.map((transfer) => transfer.ref).sort());
+  };
+  assert.deepEqual(await search([50000, 50000, 700], 50000), [[], ['TX-1', 'TX-2']]);
+  assert.deepEqual(await search([49000, 51000, 700], 50000), [[], ['TX-1', 'TX-2']]);
+  assert.deepEqual(await search([30000, 20000, 20000], 50000), [[], ['TX-1', 'TX-2', 'TX-3']]);
+  assert.deepEqual(await search([50000, 700], 50000), [['TX-1'], []]);
+  assert.deepEqual(await search([700, 900], 50000), [[], []]);
 });

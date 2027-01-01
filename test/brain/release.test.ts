@@ -56,6 +56,7 @@ test('judgeRelease releases when the statement matches records and assess is LEA
   const result = await judgeRelease(llm, lookup, {
     account_id: 'BC-WORK',
     frozen_refs: ['TX-F'],
+    reported: new Set<string>(),
     statement: 'This is my monthly salary from my employer.',
     ordinary: ordinaryFor(policies)('BCB'),
     flagged: new Set<string>(),
@@ -94,6 +95,7 @@ test('judgeRelease keeps the freeze when statement payer disagrees with records'
   const result = await judgeRelease(llm, lookup, {
     account_id: 'BC-WORK',
     frozen_refs: ['TX-F'],
+    reported: new Set<string>(),
     statement: 'My friend sent this as salary.',
     ordinary: ordinaryFor(policies)('BCB'),
     flagged: new Set<string>(),
@@ -120,6 +122,7 @@ function accountWithPayments(months: string[]): FakeLookup {
 const ASK = {
   account_id: 'NB-5',
   frozen_refs: ['TX-2027-01'],
+  reported: new Set<string>(),
   statement: 'statement text',
   ordinary: ordinaryFor(loadPolicies())('NEON'),
   flagged: new Set<string>(),
@@ -143,4 +146,65 @@ test('a statement that nothing in the records supports keeps the freeze', async 
   const result = await judgeRelease(llm, accountWithPayments([]), ASK);
   assert.equal(result.decision, 'KEEP');
   assert.match(result.reason, /supports the statement/);
+});
+
+test('a payment made earlier the same night does not support the statement', async () => {
+  const lookup = accountWithPayments([]);
+  lookup.addTransfer(makeTransfer({
+    ref: 'TX-EARLIER', at: '2027-01-01T09:30:00+06:00', amount: 30000, from_account: 'BC-50', to_account: 'NB-5', to_bank: 'NEON',
+  }));
+  const result = await judgeRelease(releaseLlm({ source_kind: 'OTHER' }), lookup, ASK);
+  assert.equal(result.decision, 'KEEP');
+  assert.equal(result.signals.some((signal) => signal.name === 'payer paid this account before'), false);
+});
+
+test('naming the victim and the amount does not free money that was reported as stolen', async () => {
+  const llm = releaseLlm({ source_kind: 'SALE', payer_name: 'Rahima Garments', payer_account: 'BC-50', amount: 30000 });
+  const lookup = accountWithPayments(['2026-12']);
+  assert.equal((await judgeRelease(llm, lookup, ASK)).decision, 'RELEASE');
+  const stolen = await judgeRelease(llm, lookup, { ...ASK, reported: new Set(['TX-2027-01']) });
+  assert.equal(stolen.decision, 'KEEP');
+  assert.match(stolen.reason, /reported as stolen/);
+});
+
+test('a reported payment is released when its sender paid regularly before', async () => {
+  const llm = releaseLlm({ source_kind: 'SALARY', payer_name: 'Rahima Garments', amount: 30000 });
+  const result = await judgeRelease(
+    llm, accountWithPayments(['2026-10', '2026-11', '2026-12']), { ...ASK, reported: new Set(['TX-2027-01']) },
+  );
+  assert.equal(result.decision, 'RELEASE');
+});
+
+test('a reported payment to an established shop is released', async () => {
+  const lookup = accountWithPayments([]);
+  lookup.addAccount(makeAccount({
+    account_id: 'NB-5',
+    bank: 'NEON',
+    type: 'BUSINESS',
+    balance: 30000,
+    monthly: ['2026-08', '2026-09', '2026-10', '2026-11', '2026-12'].map((month) => ({ month, in: 90000, out: 80000, count: 60 })),
+  }));
+  const llm = releaseLlm({ source_kind: 'SALE', payer_name: 'Rahima Garments', amount: 30000 });
+  const result = await judgeRelease(llm, lookup, { ...ASK, reported: new Set(['TX-2027-01']) });
+  assert.equal(result.decision, 'RELEASE');
+});
+
+test('on an unconnected bank a second payment of the night is no earlier dealing', async () => {
+  const lookup = new FakeLookup();
+  lookup.addAccount(makeAccount({ account_id: 'SK-5', bank: 'SKY', view: 'LIMITED', balance: undefined }));
+  lookup.addAccount(makeAccount({ account_id: 'BC-50', bank: 'BCB' }));
+  for (const [ref, time] of [['TX-1', '22:00'], ['TX-2', '22:05']] as const) {
+    lookup.addTransfer(makeTransfer({
+      ref, at: `2027-01-01T${time}:00+06:00`, amount: 30000, from_account: 'BC-50', to_account: 'SK-5', to_bank: 'SKY',
+    }));
+  }
+  const tonight = (first: boolean) => [
+    { ref: 'TX-1', at: '2027-01-01T22:00:00+06:00', dir: 'IN', amount: 30000, other_bank: 'BCB', dealt_before: first } as const,
+    { ref: 'TX-2', at: '2027-01-01T22:05:00+06:00', dir: 'IN', amount: 30000, other_bank: 'BCB', dealt_before: true } as const,
+  ];
+  const ask = { ...ASK, account_id: 'SK-5', frozen_refs: ['TX-2'], ordinary: ordinaryFor(loadPolicies())('SKY') };
+  lookup.setHistory('SK-5', tonight(false));
+  assert.equal((await judgeRelease(releaseLlm({ source_kind: 'OTHER' }), lookup, ask)).decision, 'KEEP');
+  lookup.setHistory('SK-5', tonight(true));
+  assert.equal((await judgeRelease(releaseLlm({ source_kind: 'OTHER' }), lookup, ask)).decision, 'RELEASE');
 });
