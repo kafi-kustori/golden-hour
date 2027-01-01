@@ -47,9 +47,10 @@ export async function registerPortal(app: FastifyInstance, db: pg.Pool): Promise
       if (!originAllowed(req.method, req.headers.origin, req.headers.host)) {
         return reply.code(403).send({ error: 'Origin not allowed.' });
       }
-      if (!req.url.startsWith('/api/')) return;
+      // The router decodes the address (/%61pi is /api), so only the matched route is trusted here.
+      const route = req.routeOptions.url ?? '';
       req.portalUser = await loadSessionUser(req, db);
-      if (!canAccessApi(req.portalUser, req.method, req.url)) {
+      if (!canAccessApi(req.portalUser, req.method, route)) {
         if (!req.portalUser) return reply.code(401).send({ error: 'Sign in required.' });
         return reply.code(403).send({ error: accessDeniedMessage(req.portalUser) });
       }
@@ -71,7 +72,14 @@ export async function registerPortal(app: FastifyInstance, db: pg.Pool): Promise
 
     await registerAuth(portal, db, limiter);
     await registerCases(portal, db);
-    await registerAdmin(portal, db);
+    await portal.register(async (adminOnly) => {
+      adminOnly.addHook('onRequest', async (req, reply) => {
+        if (req.portalUser?.role !== 'ADMIN' || req.portalUser.status !== 'APPROVED') {
+          return reply.code(403).send({ error: 'Administrators only.' });
+        }
+      });
+      await registerAdmin(adminOnly, db);
+    });
     await registerNotices(portal, db);
     await registerDocuments(portal);
   });

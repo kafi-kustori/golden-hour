@@ -248,3 +248,39 @@ test('officers and admin reach shared case routes; admin-only routes refuse offi
     await app.close();
   }
 });
+
+test('an encoded address cannot skip the sign-in and role checks', async () => {
+  const token = newSessionToken();
+  const { pool, queries } = fakePool([
+    (sql, params) => {
+      if (sql.includes('from sessions s') && params[0] === hashToken(token)) {
+        return { rows: [{ ...PENDING_USER, status: 'APPROVED' }], rowCount: 1 };
+      }
+      return undefined;
+    },
+  ]);
+  const app = Fastify();
+  await registerPortal(app, pool);
+  await app.ready();
+  try {
+    const before = queries.length;
+    for (const url of ['/%61pi/admin/officers', '/api/%61dmin/officers', '/%61pi/cases', '/%61pi/%61dmin/overview']) {
+      const visitor = await app.inject({ method: 'GET', url });
+      assert.equal(visitor.statusCode, 401, `visitor ${url}`);
+    }
+    assert.equal(queries.length, before, 'a visitor without a session reads nothing');
+
+    for (const url of ['/%61pi/admin/officers', '/api/%61dmin/officers', '/%61pi/%61dmin/overview']) {
+      const officer = await app.inject({ method: 'GET', url, cookies: { [SESSION_COOKIE]: token } });
+      assert.equal(officer.statusCode, 403, `officer ${url}`);
+    }
+    const approve = await app.inject({
+      method: 'POST',
+      url: '/%61pi/admin/officers/11111111-1111-4111-8111-111111111111/status',
+      payload: { status: 'APPROVED' },
+    });
+    assert.equal(approve.statusCode, 401);
+  } finally {
+    await app.close();
+  }
+});
