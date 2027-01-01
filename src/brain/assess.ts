@@ -352,6 +352,25 @@ function percent(value: number): string {
   return `${Math.round(value * ASSESS_CONSTANTS.PERCENT_SCALE)}%`;
 }
 
+export function verdictForScore(score: number, signals: Signal[]): Assessment['verdict'] {
+  const C = ASSESS_CONSTANTS;
+  const suspiciousCount = signals.filter((signal) => signal.weight > 0).length;
+  const strongHonest = signals.some((signal) => (
+    signal.name === SIGNAL_HONEST_BUSINESS || signal.name === SIGNAL_HONEST_AGENT
+  ));
+  let verdict: Assessment['verdict'] = 'LEAVE';
+  if (score >= C.FREEZE_SCORE && suspiciousCount >= C.FREEZE_MIN_SUSPICIOUS_SIGNALS) {
+    verdict = 'FREEZE';
+  } else if (score >= C.WATCH_SCORE) {
+    verdict = 'WATCH';
+  }
+  // City Notice 3: an established honest shop or agent pattern is never frozen on suspicion alone.
+  if (verdict === 'FREEZE' && strongHonest) {
+    verdict = 'WATCH';
+  }
+  return verdict;
+}
+
 /**
  * Pure scoring over already-gathered facts. Every signal names its actual numbers so the
  * decision can be read by a bank officer.
@@ -538,21 +557,7 @@ export function scoreFacts(facts: AccountFacts): Assessment {
   }
 
   const score = signals.reduce((sum, signal) => sum + signal.weight, 0);
-  const suspiciousCount = signals.filter((signal) => signal.weight > 0).length;
-  const strongHonest = signals.some((signal) => (
-    signal.name === SIGNAL_HONEST_BUSINESS || signal.name === SIGNAL_HONEST_AGENT
-  ));
-
-  let verdict: Assessment['verdict'] = 'LEAVE';
-  if (score >= C.FREEZE_SCORE && suspiciousCount >= C.FREEZE_MIN_SUSPICIOUS_SIGNALS) {
-    verdict = 'FREEZE';
-  } else if (score >= C.WATCH_SCORE) {
-    verdict = 'WATCH';
-  }
-  // City Notice 3: an established honest shop or agent pattern is never frozen on suspicion alone.
-  if (verdict === 'FREEZE' && strongHonest) {
-    verdict = 'WATCH';
-  }
+  const verdict = verdictForScore(score, signals);
 
   return {
     account_id: facts.account_id,
