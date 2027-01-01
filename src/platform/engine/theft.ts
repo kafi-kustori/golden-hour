@@ -1,6 +1,8 @@
 import type { EvidenceOnHand, FreezeRequest, Investigation, Need, TheftSearch } from '../../shared/brain-api';
 import type { AskInfo, Assessment, BankId, Holding, Policy, Transfer } from '../../shared/types';
+import { applyCorrections, type Correction } from '../../brain/corrections';
 import { amountFromText } from '../../brain/understand';
+import { listCorrections } from '../repo/corrections';
 import type { FreezeRow } from '../repo/freezes';
 import { saveTrace } from '../repo/transfers';
 import { closeCase } from './closing';
@@ -24,6 +26,14 @@ const SAME_TIME_MINUTES = 15;
 const STATEMENT_QUESTIONS: AskInfo[] = ['HOW_IT_HAPPENED', 'AMOUNT_AND_TIME', 'RECIPIENT'];
 
 type JudgedHolding = Holding & { assessment: Assessment };
+
+/** A verdict as it counts, with the officer's correction that changed it. */
+interface Judgement {
+  assessment: Assessment;
+  bank: BankId | null;
+  type: string;
+  used: Correction | null;
+}
 
 export async function advanceTheft(c: CaseContext): Promise<void> {
   const reported = await reportedPayments(c);
@@ -155,9 +165,10 @@ function investigate(c: CaseContext, payments: Transfer[]): Promise<Investigatio
 
 async function followMoney(c: CaseContext, reported: Transfer[]): Promise<JudgedHolding[]> {
   const found = await investigate(c, reported);
-  const assessments = await Promise.all(found.assessments.map((assessment) => withSecondLook(c, assessment, found)));
+  const judgements = await correct(c, await Promise.all(found.assessments.map((assessment) => withSecondLook(c, assessment, found))));
+  const assessments = judgements.map((judgement) => judgement.assessment);
   c.addUnsure(unique([...found.unsure, ...assessments.flatMap((assessment) => assessment.unsure)]));
-  await noteVerdicts(c, assessments);
+  noteVerdicts(c, judgements);
 
   const trail = found.trace.hops.map((hop) => `${hop.transfer.ref}:${hop.stolen}`).join(' ');
   if (trail !== c.state.trail) {
@@ -193,23 +204,34 @@ async function withSecondLook(c: CaseContext, assessment: Assessment, found: Inv
   return looks[assessment.account_id];
 }
 
-async function noteVerdicts(c: CaseContext, assessments: Assessment[]): Promise<void> {
+/** What the officers of a bank corrected before counts last, or the second look would undo it. */
+async function correct(c: CaseContext, assessments: Assessment[]): Promise<Judgement[]> {
+  const accounts = await Promise.all(assessments.map((assessment) => c.lookup.account(assessment.account_id)));
+  const banks = unique(accounts.flatMap((account) => (account ? [account.bank] : [])));
+  const corrections = (await Promise.all(banks.map((bank) => listCorrections(c.core.db, bank)))).flat();
+  return assessments.map((assessment, index) => {
+    const account = accounts[index];
+    if (!account) return { assessment, bank: bankOfAccount(assessment.account_id), type: '', used: null };
+    return { ...applyCorrections(assessment, account, corrections), bank: account.bank, type: account.type };
+  });
+}
+
+function noteVerdicts(c: CaseContext, judgements: Judgement[]): void {
   const known = (c.state.verdicts ??= {});
-  for (const assessment of assessments) {
-    if (known[assessment.account_id] === assessment.verdict) continue;
-    known[assessment.account_id] = assessment.verdict;
-    const account = await c.lookup.account(assessment.account_id);
+  for (const { assessment, bank, type, used } of judgements) {
+    const { account_id, verdict, score, signals } = assessment;
+    if (known[account_id] === verdict) continue;
+    known[account_id] = verdict;
+    const correction = used ? ` ${assessment.unsure.at(-1)} Their reason: ${used.reason}` : '';
     c.step({
       kind: 'ASSESS',
-      title: `Judged an account: ${assessment.verdict}`,
-      detail: `${assessment.account_id}, score ${assessment.score}. ${assessment.signals.map((signal) => signal.note).join(' ')}`,
+      title: `Judged an account: ${verdict}`,
+      detail: `${account_id}, score ${score}. ${signals.map((signal) => signal.note).join(' ')}${correction}`,
       result: 'OK',
-      bank: bankOfAccount(assessment.account_id),
-      evidence: [assessment.account_id],
-      data: {
-        account_id: assessment.account_id, account_type: account?.type ?? '', verdict: assessment.verdict,
-        score: assessment.score, signals: assessment.signals,
-      },
+      bank,
+      evidence: [account_id],
+      // An officer's correction is compared with these facts of later cases.
+      data: { account_id, account_type: type, verdict, score, signals, correction: used },
     });
   }
 }
