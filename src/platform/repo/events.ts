@@ -1,5 +1,6 @@
 // For toWellFormed: the project's library setting stops at ES2023.
 /// <reference lib="es2024.string" />
+import { withoutPhones } from '../../shared/phones';
 import type { CityEvent } from '../../shared/types';
 import type { Queryable } from '../db';
 
@@ -22,9 +23,13 @@ function storable(value: unknown): unknown {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [storable(key), storable(item)]));
 }
 
-/** jsonb holds neither a NUL nor half a surrogate pair, so an event with one could never be saved. */
+/** jsonb holds neither a NUL nor half a surrogate pair, and a saved event never holds a phone number. */
 export function cleanEvent(event: CityEvent): CityEvent {
-  return storable(event) as CityEvent;
+  const clean = storable(event) as CityEvent;
+  const scrubbed = withoutPhones(clean) as CityEvent;
+  // The token is a credential; a changed one would cut the bank off.
+  if ('token' in clean) scrubbed.token = clean.token;
+  return scrubbed;
 }
 
 /** Returns true when the event was new; a repeat of (run, n) is ignored. */
@@ -60,7 +65,7 @@ export async function markProcessed(db: Queryable, runUuid: string, n: number): 
 export async function markFailed(db: Queryable, runUuid: string, n: number, error: string): Promise<void> {
   await db.query(
     'update events set attempts = attempts + 1, last_error = $3 where run = $1 and n = $2',
-    [runUuid, n, error.slice(0, 2000)],
+    [runUuid, n, withoutPhones(error).slice(0, 2000)],
   );
 }
 
