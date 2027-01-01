@@ -283,9 +283,24 @@ export async function registerAdmin(portal: FastifyInstance, db: pg.Pool): Promi
     return reply.send(mapOfficer(rows[0]));
   });
 
+  portal.post('/api/admin/banks/:id/status', async (req, reply) => {
+    const id = (req.params as { id?: string }).id;
+    const parsed = statusSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: firstIssue(parsed.error) });
+
+    const { rows } = await db.query(
+      `update banks set portal_status = $1
+       where id = $2
+       returning id, name, portal_status`,
+      [parsed.data.status, id],
+    );
+    if (rows.length === 0) return reply.code(404).send({ error: 'Bank not found.' });
+    return reply.send({ id: rows[0].id, name: rows[0].name, status: rows[0].portal_status });
+  });
+
   portal.get('/api/admin/banks', async (_req, reply) => {
     const [banksRes, officersRes, casesRes, freezesRes] = await Promise.all([
-      db.query<{ id: string; name: string }>('select id, name from banks order by name'),
+      db.query<{ id: string; name: string; portal_status: string }>('select id, name, portal_status from banks order by name'),
       db.query<{ bank: string; status: string; count: number }>(
         `select bank, status, count(*)::int as count from users
          where role = 'OFFICER' and bank is not null group by bank, status`,
@@ -313,6 +328,7 @@ export async function registerAdmin(portal: FastifyInstance, db: pg.Pool): Promi
       banksRes.rows.map((bank) => ({
         id: bank.id,
         name: bank.name,
+        status: bank.portal_status,
         officers: officersByBank.get(bank.id) ?? { pending: 0, approved: 0, suspended: 0 },
         cases: casesByBank.get(bank.id) ?? 0,
         activeFreezes: freezesByBank.get(bank.id) ?? 0,

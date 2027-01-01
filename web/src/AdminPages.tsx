@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { api } from './api.ts';
 import { formatNumber, formatTime, formatTk, formatUsd } from './format.ts';
 import { Link } from './router.tsx';
-import type { Officer, UserStatus } from './types.ts';
+import type { AdminBank, Officer, UserStatus } from './types.ts';
 import { usePolled } from './usePolled.ts';
 import {
   Badge,
@@ -162,6 +162,23 @@ export function OfficersPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmSuspendId, setConfirmSuspendId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [busyBankId, setBusyBankId] = useState<string | null>(null);
+  const [confirmSuspendBankId, setConfirmSuspendBankId] = useState<string | null>(null);
+  const [bankActionError, setBankActionError] = useState<string | null>(null);
+
+  async function setBankStatus(bank: AdminBank, status: AdminBank['status']) {
+    setBusyBankId(bank.id);
+    setBankActionError(null);
+    try {
+      await api.setBankStatus(bank.id, status);
+      setConfirmSuspendBankId(null);
+      reload();
+    } catch (err) {
+      setBankActionError(messageOf(err, 'Could not update the bank.'));
+    } finally {
+      setBusyBankId(null);
+    }
+  }
 
   async function setStatus(officer: Officer, status: 'APPROVED' | 'SUSPENDED') {
     setBusyId(officer.id);
@@ -197,11 +214,18 @@ export function OfficersPage() {
         <>
           <section aria-labelledby="banks-heading">
             <h2 id="banks-heading">Banks</h2>
+            <p className="page-sub">Suspending a bank closes only its portal; its cases go on.</p>
+            {bankActionError && (
+              <p className="form-error" role="alert">
+                {bankActionError}
+              </p>
+            )}
             <div className="table-wrap">
               <table>
                 <thead>
                   <tr>
                     <th scope="col">Bank</th>
+                    <th scope="col">Status</th>
                     <th scope="col" className="num">
                       Pending officers
                     </th>
@@ -217,6 +241,7 @@ export function OfficersPage() {
                     <th scope="col" className="num">
                       Active freezes
                     </th>
+                    <th scope="col">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -225,11 +250,58 @@ export function OfficersPage() {
                       <td>
                         {bank.name} <span className="muted mono">{bank.id}</span>
                       </td>
+                      <td>
+                        <Badge tone={bank.status === 'SUSPENDED' ? 'bad' : 'ok'}>{bank.status}</Badge>
+                      </td>
                       <td className="num">{formatNumber(bank.officers.pending)}</td>
                       <td className="num">{formatNumber(bank.officers.approved)}</td>
                       <td className="num">{formatNumber(bank.officers.suspended)}</td>
                       <td className="num">{formatNumber(bank.cases)}</td>
                       <td className="num">{formatNumber(bank.activeFreezes)}</td>
+                      <td>
+                        <div className="button-row">
+                          {bank.status === 'SUSPENDED' ? (
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={busyBankId === bank.id}
+                              onClick={() => void setBankStatus(bank, 'APPROVED')}
+                            >
+                              {busyBankId === bank.id ? 'Approving…' : 'Approve bank'}
+                            </button>
+                          ) : confirmSuspendBankId === bank.id ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-danger"
+                                disabled={busyBankId === bank.id}
+                                onClick={() => void setBankStatus(bank, 'SUSPENDED')}
+                              >
+                                {busyBankId === bank.id ? 'Suspending…' : 'Confirm suspend'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={busyBankId === bank.id}
+                                onClick={() => setConfirmSuspendBankId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-quiet-danger"
+                              onClick={() => {
+                                setBankActionError(null);
+                                setConfirmSuspendBankId(bank.id);
+                              }}
+                            >
+                              Suspend bank
+                            </button>
+                          )}
+                        </div>
+                      </td>
                     </tr>
                   ))}
                 </tbody>

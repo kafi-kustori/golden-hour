@@ -125,6 +125,7 @@ create table if not exists banks (
 );
 insert into banks (id, name) values ('BCB','Byte City Bank'),('DOEL','Doel Wallet'),('NEON','Neon Bank'),
   ('OHB','Old Harbour Bank'),('SKY','Skyline Bank') on conflict do nothing;
+alter table banks add column if not exists portal_status text not null default 'APPROVED' check (portal_status in ('APPROVED','SUSPENDED'));
 
 create table if not exists users (
   id uuid primary key default gen_random_uuid(),

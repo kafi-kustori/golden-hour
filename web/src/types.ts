@@ -174,9 +174,12 @@ export interface Officer {
   createdAt: string;
 }
 
+export type BankPortalStatus = 'APPROVED' | 'SUSPENDED';
+
 export interface AdminBank {
   id: string;
   name: string;
+  status: BankPortalStatus;
   officers: { pending: number; approved: number; suspended: number };
   cases: number;
   activeFreezes: number;
