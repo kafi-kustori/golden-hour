@@ -39,24 +39,21 @@ interface Graph {
   otherFreezes: Freeze[];
 }
 
-function accountKey(bank: string | null, account: string | null): string {
-  return `${bank ?? '?'}|${account ?? '?'}`;
-}
-
 /** A transfer with no receiving account, or to a cash/ATM destination, leaves the banking system. */
 export function isCashOut(transfer: Transfer): boolean {
   if (!transfer.toAccount || !transfer.toBank) return true;
   return /\bcash\b|\batm\b|withdraw/i.test(`${transfer.toAccount} ${transfer.toBank}`);
 }
 
-function buildGraph(transfers: Transfer[], freezes: Freeze[]): Graph {
+export function buildGraph(transfers: Transfer[], freezes: Freeze[]): Graph {
   const edges: MapEdge[] = [];
   const info = new Map<string, { account: string; bank: string | null; cashOut: boolean }>();
 
   for (const transfer of transfers) {
-    const fromKey = accountKey(transfer.fromBank, transfer.fromAccount);
+    // An unknown account has no number and gets a box of its own.
+    const fromKey = `node:${transfer.fromNode ?? transfer.ref}`;
     const cashOut = isCashOut(transfer);
-    const toKey = cashOut ? `cash:${transfer.ref}` : accountKey(transfer.toBank, transfer.toAccount);
+    const toKey = cashOut ? `cash:${transfer.ref}` : `node:${transfer.toNode}`;
     if (!info.has(fromKey)) {
       info.set(fromKey, { account: transfer.fromAccount ?? '—', bank: transfer.fromBank, cashOut: false });
     }
@@ -78,7 +75,8 @@ function buildGraph(transfers: Transfer[], freezes: Freeze[]): Graph {
     });
   }
 
-  // Columns per hop: origins on the left, each transfer moves one column right.
+  // Columns per hop: origins on the left, every other account one column right of where the money first came from.
+  // A column is set once, or money that returns to an account would push the boxes off screen.
   const hopValues = transfers.map((transfer) => transfer.hop);
   const baseHop = hopValues.length > 0 ? Math.min(...hopValues) : 1;
   const hasIncoming = new Set(edges.map((edge) => edge.to));
@@ -86,21 +84,9 @@ function buildGraph(transfers: Transfer[], freezes: Freeze[]): Graph {
   for (const key of info.keys()) {
     if (!hasIncoming.has(key)) depth.set(key, 0);
   }
-  const sortedEdges = [...edges].sort((a, b) => a.hop - b.hop);
-  let changed = true;
-  for (let pass = 0; changed && pass <= info.size; pass += 1) {
-    changed = false;
-    for (const edge of sortedEdges) {
-      if (!depth.has(edge.from)) {
-        depth.set(edge.from, Math.max(0, edge.hop - baseHop));
-        changed = true;
-      }
-      const next = depth.get(edge.from)! + 1;
-      if ((depth.get(edge.to) ?? 0) < next) {
-        depth.set(edge.to, next);
-        changed = true;
-      }
-    }
+  for (const edge of [...edges].sort((a, b) => a.hop - b.hop)) {
+    if (!depth.has(edge.from)) depth.set(edge.from, Math.max(0, edge.hop - baseHop));
+    if (!depth.has(edge.to)) depth.set(edge.to, depth.get(edge.from)! + 1);
   }
 
   const columns: string[][] = [];
@@ -115,8 +101,9 @@ function buildGraph(transfers: Transfer[], freezes: Freeze[]): Graph {
   for (const freeze of freezes) {
     if (!isActiveFreeze(freeze.status)) continue;
     if (isFullFreeze(freeze)) {
-      const key = accountKey(freeze.bank, freeze.accountId);
-      if (info.has(key) && !info.get(key)!.cashOut) {
+      // A masked id never equals a full one, so this cannot pick a lookalike.
+      const key = [...info].find(([, node]) => node.account === freeze.accountId)?.[0];
+      if (key) {
         frozenByKey.set(key, (frozenByKey.get(key) ?? 0) + freeze.amount);
         continue;
       }
@@ -216,14 +203,21 @@ export function MoneyMap({
           {graph.edges.map((edge, index) => {
             const from = graph.nodeByKey.get(edge.from)!;
             const to = graph.nodeByKey.get(edge.to)!;
-            const x1 = nodeX(from) + BOX_W;
-            const y1 = nodeY(from) + BOX_H / 2;
-            const x2 = nodeX(to);
-            const y2 = nodeY(to) + BOX_H / 2;
-            const curve = Math.max(24, (x2 - x1) * 0.45);
-            const path = `M ${x1} ${y1} C ${x1 + curve} ${y1}, ${x2 - curve} ${y2}, ${x2} ${y2}`;
-            const midX = (x1 + x2) / 2;
-            const midY = (y1 + y2) / 2;
+            // Money that goes back, or stays in the column, leaves on the left and lower down,
+            // so its amount is not printed over the amount that came in.
+            const step = to.column - from.column;
+            const lane = step > 0 ? BOX_H / 2 : BOX_H - 12;
+            const x1 = nodeX(from) + (step > 0 ? BOX_W : 0);
+            const y1 = nodeY(from) + lane;
+            const x2 = nodeX(to) + (step < 0 ? BOX_W : 0);
+            const y2 = nodeY(to) + lane;
+            const curve = Math.max(24, Math.abs(x2 - x1) * 0.45);
+            const c1 = x1 + (step > 0 ? curve : -curve);
+            const c2 = x2 + (step < 0 ? curve : -curve);
+            const path = `M ${x1} ${y1} C ${c1} ${y1}, ${c2} ${y2}, ${x2} ${y2}`;
+            // In the gap beside the sender, because the middle of a long arrow lies behind a box.
+            const midX = x1 + (step > 0 ? GAP_X : -GAP_X) / 2;
+            const midY = Math.abs(step) > 1 ? y1 : (y1 + y2) / 2;
             const split = edge.stolenPart !== edge.amount;
             return (
               <g key={`edge-${index}`}>

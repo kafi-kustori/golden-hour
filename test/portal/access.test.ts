@@ -229,6 +229,83 @@ test('HOLDER sees null-bank steps without data and without detail for UNDERSTAND
   assert.equal(admin.detail, makeStep().detail);
 });
 
+const CALLER = { customerId: 'C-118', customerName: 'Rahima Khatun' };
+
+test('summary and unsure mask the account ids of other banks for officers, not for admin', () => {
+  const header = makeHeader({
+    ...CALLER,
+    summary: 'BC-1029 sent 85,000 Tk (TX-7043816) to NB-4471, then DW-0090 under rule NB-C14.',
+    // Callers and the LLM also write ids in lower case, with long dashes and in Bangla digits.
+    unsure: ['Account DW-0090 is LIMITED', 'nb\u20114471, DW\u20130090 and DW-\u09e6\u09e6\u09ef\u09e6 were not found'],
+  });
+
+  const home = redactCaseHeader(header, HOME_BCB, 'HOME');
+  assert.equal(home.summary, 'BC-1029 sent 85,000 Tk (TX-7043816) to NB-**71, then DW-**90 under rule NB-C14.');
+  assert.deepEqual(home.unsure, ['Account DW-**90 is LIMITED', 'nb-**71, DW-**90 and DW-**\u09ef\u09e6 were not found']);
+  assert.equal(home.customerName, 'Rahima Khatun');
+
+  const holder = redactCaseHeader(header, HOLDER_NEON, 'HOLDER');
+  assert.equal(holder.summary, 'BC-**29 sent 85,000 Tk (TX-7043816) to NB-4471, then DW-**90 under rule NB-C14.');
+  assert.equal(holder.unsure[1].startsWith('nb\u20114471, DW-**90'), true, 'the own id stays as written');
+
+  assert.deepEqual(redactCaseHeader(header, ADMIN, 'ADMIN'), header);
+});
+
+test('a HOLDER never reads the name or id of the caller in summary and unsure', () => {
+  const header = makeHeader({
+    ...CALLER,
+    summary: "Rahima's account lost 85,000 Tk; customer C-118 (KHATUN) says she shared no code.",
+    unsure: ['rahima khatun did not name the receiver', 'Customer C-1189 reported the same account', 'C\u2011118 called'],
+  });
+  const holder = redactCaseHeader(header, HOLDER_NEON, 'HOLDER');
+  assert.equal(
+    holder.summary,
+    "the caller's account lost 85,000 Tk; customer the caller (the caller) says she shared no code.",
+  );
+  assert.deepEqual(holder.unsure, [
+    'the caller did not name the receiver',
+    'Customer C-1189 reported the same account',
+    'the caller called',
+  ]);
+
+  const home = redactCaseHeader(header, HOME_BCB, 'HOME');
+  assert.equal(home.summary, header.summary);
+  assert.deepEqual(home.unsure, header.unsure);
+});
+
+test('title and detail of null-bank steps go through the same filter', () => {
+  const step = makeStep({
+    bank: null,
+    kind: 'TRACE',
+    title: "Followed Rahima's money from BC-1029",
+    detail: 'RAHIMA KHATUN (C-118) paid NB-4471, which paid DW-0090.',
+  });
+
+  const home = redactStep(step, HOME_BCB, 'HOME', undefined, CALLER);
+  assert.equal(home.title, "Followed Rahima's money from BC-1029");
+  assert.equal(home.detail, 'RAHIMA KHATUN (C-118) paid NB-**71, which paid DW-**90.');
+
+  const holder = redactStep(step, HOLDER_NEON, 'HOLDER', undefined, CALLER);
+  assert.equal(holder.title, "Followed the caller's money from BC-**29");
+  assert.equal(holder.detail, 'the caller (the caller) paid NB-4471, which paid DW-**90.');
+
+  const admin = redactStep(step, ADMIN, 'ADMIN', undefined, CALLER);
+  assert.equal(admin.title, step.title);
+  assert.equal(admin.detail, step.detail);
+});
+
+test('the name filter works on whole words, short names and Bangla names', () => {
+  const shown = (customerName: string | null, text: string) =>
+    redactCaseHeader(makeHeader({ customerId: null, customerName, summary: null, unsure: [text] }), HOLDER_NEON, 'HOLDER')
+      .unsure[0];
+
+  assert.equal(shown('Md. Ali Khan', 'Ali paid Alim, then KHAN paid again'), 'the caller paid Alim, then the caller paid again');
+  assert.equal(shown('Jo Li', 'Jo Li paid twice'), 'the caller paid twice');
+  // Bangla joins the case ending to the name.
+  assert.equal(shown('\u09b0\u09b9\u09bf\u09ae', '\u09b0\u09b9\u09bf\u09ae\u09c7\u09b0 account'), 'the caller\u09c7\u09b0 account');
+  for (const name of [null, '', ' ', '-']) assert.equal(shown(name, 'Paid - twice'), 'Paid - twice');
+});
+
 test('maskAccount keeps the prefix and last two characters', () => {
   assert.equal(maskAccount('DW-123490'), 'DW-**90');
   assert.equal(maskAccount('BC-100001'), 'BC-**01');
