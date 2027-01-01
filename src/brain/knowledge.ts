@@ -242,6 +242,8 @@ const ANSWER_SYSTEM = [
   'If the knowledge does not contain the answer, say clearly in the caller language that the information is not available.',
   'If a NOTICE disagrees with an older DOCUMENT, the NOTICE wins; a bank NOTICE is authoritative.',
   'Express dates and durations relative to the supplied current city time now.',
+  'An item marked NOT IN FORCE YET describes the future: say that it does not apply today and from which date it will.',
+  'When somebody asks about an offer, prize or cashback that no item mentions, say that the bank has announced no such thing, and tell them to send no money and share no code for it.',
   'Return JSON: { "reply": string, "used": array of knowledge item ids you used, "unsure": array of strings for doubts }.',
   'Never ask for a PIN, password, or one-time code, and never promise money will be returned.',
 ].join('\n');
