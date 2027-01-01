@@ -48,8 +48,8 @@ export interface Brain {
   /** Turn a changed bank document (text, or PDF pages when it has no text) into a Policy; null when it holds no freeze rule. Throws if the result is not valid. */
   readRuleChange(llm: Llm, bank: BankId, documentId: string, effective: string, content: { body: string | null; pages: Buffer[] }, previous: Policy | null): Promise<Policy | null>;
   /**
-   * Pick the few library items that can answer, without the LLM. The caller must leave out replaced, withdrawn and
-   * not-yet-effective documents, and documents of other issuers than the customer's bank and CITY.
+   * Pick the few library items that can answer, without the LLM. The caller must leave out replaced and withdrawn
+   * documents and those of other issuers than the customer's bank and CITY, and mark the ones that begin later.
    */
   selectKnowledge(question: string, bank: BankId, items: KnowledgeItem[]): KnowledgeItem[];
   answerQuestion(llm: Llm, message: MessageEvent, u: Understanding, knowledge: KnowledgeItem[], now: string): Promise<{ reply: string; used: string[]; unsure: string[] }>;
