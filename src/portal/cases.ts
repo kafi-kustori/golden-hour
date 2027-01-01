@@ -95,6 +95,17 @@ type LinkRow = {
   opened_at: Date;
 };
 
+type CorrectionRow = {
+  id: string;
+  bank: string;
+  account_id: string;
+  decided: string;
+  should_be: string;
+  reason: string;
+  created_by_name: string | null;
+  created_at: Date | string;
+};
+
 function mapHeader(row: CaseRow): CaseHeader {
   return {
     id: row.id,
@@ -167,7 +178,20 @@ function mapFreeze(row: FreezeRow): FreezeRecord {
   };
 }
 
-async function loadCaseBanks(db: pg.Pool, caseIds: string[]): Promise<Map<string, CaseBankRow[]>> {
+export function mapCorrection(row: CorrectionRow) {
+  return {
+    id: row.id,
+    bank: row.bank,
+    accountId: row.account_id,
+    decided: row.decided,
+    shouldBe: row.should_be,
+    reason: row.reason,
+    createdByName: row.created_by_name,
+    createdAt: isoDate(row.created_at),
+  };
+}
+
+export async function loadCaseBanks(db: pg.Pool, caseIds: string[]): Promise<Map<string, CaseBankRow[]>> {
   const byCase = new Map<string, CaseBankRow[]>();
   if (caseIds.length === 0) return byCase;
   const { rows } = await db.query<{ case_id: string; bank: string; role: string }>(
@@ -274,7 +298,9 @@ export async function registerCases(portal: FastifyInstance, db: pg.Pool): Promi
     const role = roleInCase(caseBanks, viewer);
     if (!role) return reply.code(404).send({ error: 'Case not found.' });
 
-    const [stepsResult, transfersResult, freezesResult, linksResult, llmResult, names] = await Promise.all([
+    const [
+      stepsResult, transfersResult, freezesResult, linksResult, llmResult, correctionsResult, names,
+    ] = await Promise.all([
       db.query<StepRow>(
         `select id, at, city_at, kind, title, detail, result, bank, documents, evidence, data
          from steps where case_id = $1 order by id asc`,
@@ -301,6 +327,14 @@ export async function registerCases(portal: FastifyInstance, db: pg.Pool): Promi
         `select coalesce(sum(cost_usd), 0)::float8 as cost, count(*)::int as calls
          from llm_calls where case_id = $1`,
         [id],
+      ),
+      db.query<CorrectionRow>(
+        `select c.id, c.bank, c.account_id, c.decided, c.should_be, c.reason, u.name as created_by_name, c.created_at
+         from corrections c
+         left join users u on u.id = c.created_by
+         where c.case_id = $1 and ($2::boolean or c.bank = $3)
+         order by c.created_at desc`,
+        [id, user.role === 'ADMIN', user.bank],
       ),
       loadBankNames(db),
     ]);
@@ -357,6 +391,7 @@ export async function registerCases(portal: FastifyInstance, db: pg.Pool): Promi
         costUsd: Number(llmResult.rows[0]?.cost ?? 0),
         calls: Number(llmResult.rows[0]?.calls ?? 0),
       },
+      corrections: correctionsResult.rows.map(mapCorrection),
     };
     return reply.send(redactPhones(body));
   });

@@ -3,6 +3,9 @@ import type { AccountTransfer, Assessment, Llm, Lookup, Signal } from '../shared
 import type { CheckedArgument, SecondLook } from '../shared/brain-api';
 import { verdictForScore } from './assess';
 
+/** An opinion of the model, so it never counts as one of the bank's own signals. */
+export const SECOND_LOOK_SIGNAL = 'second look';
+
 const MAX_ROWS = 60;
 const MAX_PER_SIDE = 2;
 const MAX_ADJUSTMENT = 2;
@@ -182,7 +185,7 @@ export async function takeSecondLook(
   if (adjustment !== 0) {
     signals = [
       ...signals,
-      { name: 'second look', weight: adjustment, note: reasonLine(kept) },
+      { name: SECOND_LOOK_SIGNAL, weight: adjustment, note: reasonLine(kept) },
     ];
   }
 

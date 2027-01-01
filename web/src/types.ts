@@ -123,6 +123,19 @@ export interface LinkedCase {
   accountId: string | null;
 }
 
+export type Verdict = 'FREEZE' | 'WATCH' | 'LEAVE';
+
+export interface Correction {
+  id: string;
+  bank: string;
+  accountId: string;
+  decided: Verdict;
+  shouldBe: Verdict;
+  reason: string;
+  createdByName: string | null;
+  createdAt: string;
+}
+
 export interface CaseDetail extends CaseSummary {
   steps: VisibleStep[];
   transfers: Transfer[];
@@ -130,6 +143,7 @@ export interface CaseDetail extends CaseSummary {
   linkedCases: LinkedCase[];
   linkedHiddenCount: number;
   llm: { costUsd: number; calls: number };
+  corrections: Correction[];
 }
 
 export interface Notice {
@@ -231,4 +245,47 @@ export interface Overview {
     byModel: { model: string; costUsd: number; calls: number; inputTokens: number; outputTokens: number }[];
     byRun: LlmByRun[];
   };
+}
+
+export interface LiveRun {
+  id: string;
+  runId: string;
+  status: string;
+  startsAt: string | null;
+  endsAt: string | null;
+  secondsPerMinute: number | null;
+  cityTime: string | null;
+  eventsSaved: number;
+  eventsDone: number;
+  eventsWaiting: number;
+  eventsFailing: number;
+  oldestWaitingSeconds: number | null;
+  casesOpen: number;
+  casesClosed: number;
+  casesReplied: number;
+  actionsPending: number;
+  actionsOverdue: number;
+  freezesActive: number;
+  frozenAmount: number;
+  llmCalls: number;
+  llmFailed: number;
+  llmCostUsd: number;
+  llmAverageMs: number | null;
+}
+
+export interface LiveStep {
+  id: string;
+  at: string;
+  cityAt: string | null;
+  caseId: string;
+  cityCaseId: string | null;
+  kind: string;
+  title: string;
+  result: string | null;
+  bank: string | null;
+}
+
+export interface Live {
+  runs: LiveRun[];
+  latestSteps: LiveStep[];
 }

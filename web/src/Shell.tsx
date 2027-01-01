@@ -12,6 +12,7 @@ function navItems(user: User): NavItem[] {
   if (user.role === 'ADMIN') {
     return [
       { to: '/admin', label: 'Overview', active: (path) => path === '/admin' || path === '/' },
+      { to: '/admin/live', label: 'Live', active: (path) => path === '/admin/live' },
       { to: '/cases', label: 'Cases', active: (path) => path === '/cases' || path.startsWith('/cases/') },
       { to: '/admin/officers', label: 'Banks and officers', active: (path) => path === '/admin/officers' },
       { to: '/admin/failures', label: 'Failures', active: (path) => path === '/admin/failures' },

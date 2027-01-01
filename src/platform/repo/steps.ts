@@ -1,3 +1,4 @@
+import { withoutPhones } from '../../shared/phones';
 import type { Step, StepKind } from '../../shared/types';
 import type { Queryable } from '../db';
 
@@ -22,6 +23,7 @@ export async function addStep(
   step: Step,
   cityAt?: string | Date | null,
 ): Promise<void> {
+  step = withoutPhones(step);
   await db.query(
     `insert into steps
        (case_id, city_at, kind, title, detail, result, bank, documents, evidence, data)

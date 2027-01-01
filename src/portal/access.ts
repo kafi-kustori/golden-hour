@@ -1,4 +1,5 @@
 // Pure visibility rules for the portal. No I/O: every function takes rows and a viewer.
+import { withoutPhones } from '../shared/phones.ts';
 
 export type ViewerRole = 'ADMIN' | 'OFFICER';
 export type CaseRole = 'HOME' | 'HOLDER';
@@ -83,7 +84,7 @@ function callerPattern(caller: Caller): RegExp | null {
 }
 
 /** Masks the account ids of other banks for every officer; a HOLDER also never reads who the caller is. */
-function textFilter(viewer: Viewer, role: ResolvedRole, caller: Caller): (text: string) => string {
+export function textFilter(viewer: Viewer, role: ResolvedRole, caller: Caller): (text: string) => string {
   if (role === 'ADMIN') return (text) => text;
   const callerText = role === 'HOLDER' ? callerPattern(caller) : null;
   return (text) => {
@@ -325,14 +326,13 @@ export function redactLinkedCases(
 // ---------- phone numbers are never returned to anybody ----------
 
 const PHONE_KEY = /(^|_)(phone|phones|mobile|msisdn|whatsapp)(_?number)?$/i;
-const PHONE_TEXT = /(?<!\d)(?:\+?880[\s-]?|0)1[3-9]\d(?:[\s-]?\d){7}(?!\d)/g;
 
 export function isPhoneKey(key: string): boolean {
   return PHONE_KEY.test(key) || key.toLowerCase().endsWith('phone');
 }
 
 function scrub(value: unknown): unknown {
-  if (typeof value === 'string') return value.replace(PHONE_TEXT, '[redacted]');
+  if (typeof value === 'string') return withoutPhones(value, '[redacted]');
   if (Array.isArray(value)) return value.map(scrub);
   if (value instanceof Date) return value.toISOString();
   if (value && typeof value === 'object') {

@@ -1,3 +1,4 @@
+import { withoutPhones } from '../../shared/phones';
 import type { ActionRequest } from '../../shared/types';
 import type { Queryable } from '../db';
 
@@ -25,6 +26,7 @@ export async function beginAction(
   purpose: string,
   request: ActionRequest,
 ): Promise<ActionRow> {
+  request = withoutPhones(request);
   const inserted = await db.query<ActionRow>(
     `insert into actions (case_id, purpose, type, request)
      values ($1, $2, $3, $4::jsonb)
@@ -107,6 +109,7 @@ export async function finishAction(
   status: 'DONE' | 'FAILED',
   result: unknown,
 ): Promise<void> {
+  result = withoutPhones(result);
   await db.query(
     `update actions set status = $2, result = $3::jsonb, finished_at = now() where id = $1`,
     [id, status, result === undefined ? null : JSON.stringify(result)],
